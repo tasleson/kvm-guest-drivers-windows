@@ -862,7 +862,10 @@ VioScsiHwInitialize(IN PVOID DeviceExtension)
     RhelDbgPrint(TRACE_LEVEL_INFORMATION, " Queues %d msix_vectors %d\n", adaptExt->num_queues, adaptExt->msix_vectors);
     if (adaptExt->num_queues > 1 && ((adaptExt->num_queues + 3) > adaptExt->msix_vectors))
     {
-        adaptExt->num_queues = (USHORT)adaptExt->msix_vectors;
+        // Only ever lower num_queues here. With between num_queues and num_queues + 2 vectors,
+        // taking msix_vectors as-is would raise it past what VioScsiFindAdapter sized the
+        // uncached extension for, and possibly past the device's own queue count.
+        adaptExt->num_queues = (USHORT)min(adaptExt->num_queues, adaptExt->msix_vectors);
     }
 
     if (!adaptExt->dump_mode && adaptExt->msix_vectors > 0)
