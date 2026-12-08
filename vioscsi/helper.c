@@ -59,6 +59,10 @@ VOID SendSRB(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
     PREQUEST_LIST element;
     ULONG vq_req_idx;
     BOOLEAN telemetryActive;
+    PQUEUE_TELEMETRY queueStats = NULL;
+    ULONG slot = REQUEST_SLOT_INVALID;
+    ULONG_PTR tag = 0;
+    BOOLEAN useSlots;
 
     ENTER_FN_SRB();
 
@@ -81,7 +85,15 @@ VOID SendSRB(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
         return;
     }
 
-    if (adaptExt->num_queues > 1)
+    if (adaptExt->queue_striping && adaptExt->num_queues > 1)
+    {
+        // Ignore StorPort's per-LUN queue hint and spread this CPU's submits
+        // across all request queues, so completions are not all processed by
+        // one queue's DPC on one CPU.
+        QueueNumber = VIRTIO_SCSI_REQUEST_QUEUE_0 +
+                      ((ULONG)InterlockedIncrement(&adaptExt->queue_rr) % adaptExt->num_queues);
+    }
+    else if (adaptExt->num_queues > 1)
     {
         STARTIO_PERFORMANCE_PARAMETERS param;
         param.Size = sizeof(STARTIO_PERFORMANCE_PARAMETERS);
@@ -140,34 +152,66 @@ VOID SendSRB(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
 
     element = &adaptExt->processing_srbs[vq_req_idx];
 
-    ULONG_PTR id = element->next_id;
-
-    while ((adaptExt->tmf_cmd.SrbExtension && id == (ULONG_PTR)&adaptExt->tmf_cmd.SrbExtension->cmd) || (id == 0))
+    useSlots = (adaptExt->slot_lookup && element->SlotTable != NULL);
+    if (useSlots)
     {
-        id++;
+        // The virtio tag is the slot index plus one, so ProcessQueue can find
+        // the request in one step instead of walking the in-flight list.
+        slot = RequestSlotAcquire(element, srbExt);
+        if (slot == REQUEST_SLOT_INVALID)
+        {
+            add_buffer_req_status = -ENOSPC;
+        }
+        else
+        {
+            tag = (ULONG_PTR)slot + 1;
+        }
+    }
+    else
+    {
+        ULONG_PTR id = element->next_id;
+
+        while ((adaptExt->tmf_cmd.SrbExtension && id == (ULONG_PTR)&adaptExt->tmf_cmd.SrbExtension->cmd) || (id == 0))
+        {
+            id++;
+        }
+        tag = id;
+        element->next_id = ++id;
     }
 
-    srbExt->id = id;
-    element->next_id = ++id;
-
-    SET_VA_PA();
-    add_buffer_req_status = virtqueue_add_buf(adaptExt->vq[QueueNumber],
-                                              srbExt->psgl,
-                                              srbExt->out,
-                                              srbExt->in,
-                                              (void *)srbExt->id,
-                                              va,
-                                              pa);
+    if (!useSlots || slot != REQUEST_SLOT_INVALID)
+    {
+        srbExt->id = tag;
+        SET_VA_PA();
+        add_buffer_req_status = virtqueue_add_buf(adaptExt->vq[QueueNumber],
+                                                  srbExt->psgl,
+                                                  srbExt->out,
+                                                  srbExt->in,
+                                                  (void *)tag,
+                                                  va,
+                                                  pa);
+    }
 
     if (add_buffer_req_status == VQ_ADD_BUFFER_SUCCESS)
     {
-        PQUEUE_TELEMETRY queueStats = StorPerfQueue(adaptExt->Telemetry, vq_req_idx);
+        queueStats = StorPerfQueue(adaptExt->Telemetry, vq_req_idx);
 
         notify = virtqueue_kick_prepare(adaptExt->vq[QueueNumber]);
         element = &adaptExt->processing_srbs[vq_req_idx];
         // Stamped even while telemetry is off (it is a cheap shared-page read), so a read still
         // reports the true age of a request queued while collection was disabled.
         srbExt->SubmitTime = StorPerfInterruptTime(adaptExt);
+        if (telemetryActive)
+        {
+            // The phase timestamps use the StorPort performance counter, not interrupt time.
+            // Stamp this even when no notify is needed: the request is already queued and will be
+            // serviced by the next kick, so the device phase then includes that wait.
+            StorPerfQueryCounter(DeviceExtension, &srbExt->KickTime);
+            if (!notify && queueStats != NULL)
+            {
+                InterlockedIncrement64((PLONG64)&queueStats->KickSkippedCount);
+            }
+        }
         InsertTailList(&element->srb_list, &srbExt->list_entry);
         element->srb_cnt++;
         InterlockedIncrement64(&adaptExt->diagCounters.srbs_sent);
@@ -184,6 +228,10 @@ VOID SendSRB(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
     }
     else
     {
+        if (useSlots)
+        {
+            RequestSlotRelease(element, srbExt);
+        }
         // virtqueue_add_buf() returned -28 (ENOSPC), i.e. no space for buffer, or some other error
         InterlockedIncrement(&adaptExt->diagCounters.queue_full);
         ScsiStatus = SCSISTAT_QUEUE_FULL;
@@ -214,6 +262,11 @@ VOID SendSRB(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
     if (notify)
     {
         virtqueue_notify(adaptExt->vq[QueueNumber]);
+        if (telemetryActive && queueStats != NULL)
+        {
+            // Completions for this queue can run on another CPU, so count atomically.
+            InterlockedIncrement64((PLONG64)&queueStats->KickCount);
+        }
     }
 
     EXIT_FN_SRB();

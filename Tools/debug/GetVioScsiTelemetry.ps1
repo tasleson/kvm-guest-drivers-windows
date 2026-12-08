@@ -22,7 +22,7 @@
     request outstanding 5 seconds or more). Counters are cumulative since the adapter was
     started; take two snapshots to compute rates.
 
-    Requires Administrator rights and a vioscsi driver with telemetry version 1. A blob saved
+    Requires Administrator rights and a vioscsi driver with telemetry version 1 or 3. A blob saved
     with -SaveRaw can be parsed later, on any machine, with -InputFile.
 
 .PARAMETER InstanceName
@@ -127,7 +127,12 @@ $ErrorActionPreference = 'Stop'
 
 # Mirrors vioscsi/vioscsi.h and vioscsi/vioscsidt.h; keep in sync.
 $STOR_TELEMETRY_MAGIC           = [uint32]0x53505331
-$STOR_TELEMETRY_VERSION         = 1
+# Accepted telemetry versions. Version 1 has the original 608-byte queue record; version 3 appends
+# the submit/device/complete phase histograms and the kick/wakeup counters. Version 2 was an
+# intermediate experimental layout and is rejected rather than misread.
+$STOR_TELEMETRY_MIN_VERSION     = 1
+$STOR_TELEMETRY_MAX_VERSION     = 3
+$STOR_TELEMETRY_VERSION_V2      = 2
 # STOR_TELEMETRY header: Magic, Version, HeaderSize, QueueSize, QueueCount, TargetSize,
 # TargetCount, TargetsOffset, LatencyBuckets, StatusSlots, QueueCapacity, Reserved,
 # QueueTargetSize, QueueTargetCount, QueueTargetsOffset and Reserved2 (16 ULONGs), then the
@@ -140,10 +145,15 @@ $STATUS_CODE_OTHER              = 0xFF
 # LastCompletionTime, MaxLatencyTime, Slow1s/5s/30sCount (ULONG64s), InFlightCount and a
 # ULONG of padding.
 $QUEUE_TAIL_SIZE                = 56
-# Exact version-1 layout sizes, enforced by C_ASSERT in vioscsi.h. A layout change must
-# bump the telemetry version; these exact sizes reject a driver whose layout differs.
+# Exact layout sizes per telemetry version, enforced by C_ASSERT in vioscsi.h. A layout change
+# must bump the telemetry version; these exact sizes reject a driver whose layout differs.
 $STOR_TELEMETRY_HEADER_SIZE     = 160
-$STOR_TELEMETRY_QUEUE_SIZE      = 608
+$STOR_TELEMETRY_QUEUE_SIZE_V1   = 608
+$STOR_TELEMETRY_QUEUE_SIZE_V3   = 1696
+# STOR_TELEMETRY_PHASE_COUNT / _SUBMIT / _DEVICE / _COMPLETE: one phase histogram per request
+# that reached the virtqueue, appended to QUEUE_TELEMETRY by version 3.
+$STOR_TELEMETRY_PHASE_COUNT     = 3
+$PhasePropertyPrefixes          = @('SubmitToKick', 'KickToUsed', 'UsedToComplete')
 # TARGET_TELEMETRY: TargetId, InFlightCount (ULONGs), then 22 ULONG64s. The per-queue shards
 # (QUEUE_TARGET_TELEMETRY) reuse the same layout.
 $STOR_TELEMETRY_TARGET_SIZE     = 184
@@ -157,11 +167,11 @@ $HNS_PER_US                     = 10
 $STALL_WARN_US                  = 5000000
 # VIOSCSI_TELEMETRY_MAX_CHUNK: the largest chunk the WMI GetChunk method returns.
 $CHUNK_SIZE                     = 4096
-# Upper bound for a full read: header (160 bytes) + QueueCapacity queue slots (608 bytes each) +
-# QueueCapacity * QueueTargetCount per-queue target shards (184 bytes each; the driver budgets
-# those at 64 KiB, with at least one row per queue) + 256 targets (184 bytes each). A few hundred
-# KB is typical; 4 MB leaves
-# headroom for a very large QueueCapacity while still rejecting an absurd TotalSize.
+# Upper bound for a full read: header (160 bytes) + QueueCapacity queue slots (608 or 1696 bytes
+# each) + QueueCapacity * QueueTargetCount per-queue target shards (184 bytes each; the driver
+# budgets those at 64 KiB, with at least one row per queue) + 256 targets (184 bytes each). A few
+# hundred KB is typical; 4 MB leaves headroom for a very large QueueCapacity while still rejecting
+# an absurd TotalSize.
 $MAX_SNAPSHOT_SIZE              = 4MB
 
 # Keyed by SRB_STATUS_* with SRB_STATUS_QUEUE_FROZEN/AUTOSENSE_VALID masked off (srb.h).
@@ -442,17 +452,27 @@ function Assert-TelemetryHeader {
         throw ("{0}: bad telemetry magic 0x{1:X8}, expected 0x{2:X8}" -f
                $Header['Source'], $Header['Magic'], $STOR_TELEMETRY_MAGIC)
     }
-    if ($Header['Version'] -ne $STOR_TELEMETRY_VERSION) {
-        throw "$($Header['Source']): telemetry version $($Header['Version']) is not supported (need $STOR_TELEMETRY_VERSION)"
+    if ($Header['Version'] -eq $STOR_TELEMETRY_VERSION_V2) {
+        throw ("$($Header['Source']): telemetry version 2 is an intermediate experimental layout " +
+               "and is not supported (need version 1 or $STOR_TELEMETRY_MAX_VERSION)")
     }
-    # Version 1 has exactly one layout. A different size means this blob cannot be parsed
-    # with the offsets below, even if its version says otherwise.
+    if ($Header['Version'] -lt $STOR_TELEMETRY_MIN_VERSION -or
+        $Header['Version'] -gt $STOR_TELEMETRY_MAX_VERSION) {
+        throw ("$($Header['Source']): telemetry version $($Header['Version']) is not supported " +
+               "(need $STOR_TELEMETRY_MIN_VERSION..$STOR_TELEMETRY_MAX_VERSION)")
+    }
+    # Each accepted version has exactly one QUEUE_TELEMETRY layout. A different size means this
+    # blob cannot be parsed with the offsets below, even if its version says otherwise.
+    $expectedQueueSize = $STOR_TELEMETRY_QUEUE_SIZE_V1
+    if ($Header['Version'] -ge 3) {
+        $expectedQueueSize = $STOR_TELEMETRY_QUEUE_SIZE_V3
+    }
     if ($Header['HeaderSize'] -ne $STOR_TELEMETRY_HEADER_SIZE -or
-        $Header['QueueSize'] -ne $STOR_TELEMETRY_QUEUE_SIZE -or
+        $Header['QueueSize'] -ne $expectedQueueSize -or
         $Header['TargetSize'] -ne $STOR_TELEMETRY_TARGET_SIZE -or
         $Header['QueueTargetSize'] -ne $STOR_TELEMETRY_TARGET_SIZE) {
-        throw ("$($Header['Source']): telemetry version $STOR_TELEMETRY_VERSION requires " +
-               "HeaderSize=$STOR_TELEMETRY_HEADER_SIZE QueueSize=$STOR_TELEMETRY_QUEUE_SIZE " +
+        throw ("$($Header['Source']): telemetry version $($Header['Version']) requires " +
+               "HeaderSize=$STOR_TELEMETRY_HEADER_SIZE QueueSize=$expectedQueueSize " +
                "TargetSize=$STOR_TELEMETRY_TARGET_SIZE QueueTargetSize=$STOR_TELEMETRY_TARGET_SIZE, got " +
                "HeaderSize=$($Header['HeaderSize']) QueueSize=$($Header['QueueSize']) " +
                "TargetSize=$($Header['TargetSize']) QueueTargetSize=$($Header['QueueTargetSize'])")
@@ -465,7 +485,7 @@ function Assert-TelemetryHeader {
     $offHwm = $offStatus + 8 * $Header['StatusSlots']
     $offQueueFull = $offHwm + 8
     $offTail = $offQueueFull + 8
-    # The variable-size arrays must still fit the exact version-1 sizes.
+    # The variable-size arrays must still fit the exact size of this version's queue record.
     $maxStatusSlots = $STOR_TELEMETRY_HEADER_SIZE - $STATUS_CODES_OFFSET
     $minQueue = $offTail + $QUEUE_TAIL_SIZE
     # The per-queue target table follows the queue table, and the shared target table follows it.
@@ -476,7 +496,7 @@ function Assert-TelemetryHeader {
                              [uint64]$STOR_TELEMETRY_TARGET_SIZE
     if ($Header['StatusSlots'] -lt 1 -or $Header['LatencyBuckets'] -lt 1 -or
         $Header['StatusSlots'] -gt $maxStatusSlots -or
-        $minQueue -gt $STOR_TELEMETRY_QUEUE_SIZE -or
+        $minQueue -gt $expectedQueueSize -or
         $Header['QueueTargetCount'] -gt $STOR_TELEMETRY_MAX_TARGETS -or $Header['Reserved2'] -ne 0 -or
         $Header['QueueTargetsOffset'] -ne $expectedQueueTargetsOffset -or
         $Header['TargetsOffset'] -ne $expectedTargetsOffset -or
@@ -493,6 +513,25 @@ function Assert-TelemetryHeader {
     $Header['OffHwm'] = $offHwm
     $Header['OffQueueFull'] = $offQueueFull
     $Header['OffTail'] = $offTail
+
+    # Version 3 appends PHASE_COUNT LATENCY_STATS records, then four ULONG64 counters. Derive
+    # their offsets from the header rather than hardcoding them: the phase records start where
+    # the version-1 record ended, and the counters fill the last 32 bytes.
+    $Header['PhaseSize'] = $null
+    $Header['OffPhaseCounters'] = $null
+    $Header['OffPhases'] = $null
+    if ($Header['Version'] -ge 3) {
+        $phaseSize = 32 + 8 * $Header['LatencyBuckets']
+        $offPhaseCounters = $Header['QueueSize'] - 32
+        $offPhases = $offPhaseCounters - $STOR_TELEMETRY_PHASE_COUNT * $phaseSize
+        if ($offPhases -ne $minQueue) {
+            throw ("$($Header['Source']): inconsistent version 3 queue layout: phase records at " +
+                   "$offPhases, expected $minQueue")
+        }
+        $Header['PhaseSize'] = $phaseSize
+        $Header['OffPhaseCounters'] = $offPhaseCounters
+        $Header['OffPhases'] = $offPhases
+    }
 }
 
 function Limit-TelemetryCounts {
@@ -574,6 +613,32 @@ function Read-QueueRecord {
     $slow30s = Read-UInt64 -Data $Data -Offset ($base + $Header.OffTail + 40)
     $statusHistogram = Read-UInt64Array -Data $Data -Offset ($base + $Header.OffStatus) -Count $Header.StatusSlots
 
+    # Version 3 appends one LATENCY_STATS record per phase (submit, device, complete), then the
+    # kick and wakeup counters. Version 1 has neither, so it reports no phase records and zeros.
+    $phaseRecords = $null
+    $kickCount = [uint64]0
+    $kickSkippedCount = [uint64]0
+    $wakeupCount = [uint64]0
+    $emptyWakeupCount = [uint64]0
+    if ($Header.Version -ge 3) {
+        $phaseRecords = @()
+        for ($p = 0; $p -lt $STOR_TELEMETRY_PHASE_COUNT; $p++) {
+            $phaseBase = $base + $Header.OffPhases + $p * $Header.PhaseSize
+            $phaseRecords += [PSCustomObject]@{
+                Buckets       = Read-UInt64Array -Data $Data -Offset $phaseBase -Count $Header.LatencyBuckets
+                Completions   = Read-UInt64 -Data $Data -Offset ($phaseBase + 8 * $Header.LatencyBuckets)
+                LatencySumUs  = Read-UInt64 -Data $Data -Offset ($phaseBase + 8 * $Header.LatencyBuckets + 8)
+                MinUs         = Read-UInt64 -Data $Data -Offset ($phaseBase + 8 * $Header.LatencyBuckets + 16)
+                MaxUs         = Read-UInt64 -Data $Data -Offset ($phaseBase + 8 * $Header.LatencyBuckets + 24)
+            }
+        }
+        $counterBase = $base + $Header.OffPhaseCounters
+        $kickCount = Read-UInt64 -Data $Data -Offset $counterBase
+        $kickSkippedCount = Read-UInt64 -Data $Data -Offset ($counterBase + 8)
+        $wakeupCount = Read-UInt64 -Data $Data -Offset ($counterBase + 16)
+        $emptyWakeupCount = Read-UInt64 -Data $Data -Offset ($counterBase + 24)
+    }
+
     return [PSCustomObject]@{
         Index              = $Index
         LatencyBuckets     = $buckets
@@ -598,6 +663,11 @@ function Read-QueueRecord {
         Slow5s             = $slow5s
         Slow30s            = $slow30s
         StatusHistogram    = $statusHistogram
+        PhaseRecords       = $phaseRecords
+        KickCount          = $kickCount
+        KickSkippedCount   = $kickSkippedCount
+        WakeupCount        = $wakeupCount
+        EmptyWakeupCount   = $emptyWakeupCount
     }
 }
 
@@ -613,7 +683,37 @@ function New-QueueObject {
         $avgUs = [math]::Round($Record.LatencySumUs / $Record.Completions, 1)
     }
 
-    return [PSCustomObject]@{
+    # Phase split of the latency, version 3 only. For version 1 every phase has no samples:
+    # average and percentiles are undefined and the count/sum are zero.
+    $phaseValues = [ordered]@{}
+    for ($p = 0; $p -lt $STOR_TELEMETRY_PHASE_COUNT; $p++) {
+        $prefix = $PhasePropertyPrefixes[$p]
+        $phaseBuckets = $null
+        $phaseAvgUs = $null
+        $phaseP50Us = $null
+        $phaseP99Us = $null
+        $phaseSumUs = [uint64]0
+        $phaseCount = [uint64]0
+        if ($null -ne $Record.PhaseRecords) {
+            $phase = $Record.PhaseRecords[$p]
+            $phaseBuckets = $phase.Buckets
+            $phaseSumUs = $phase.LatencySumUs
+            $phaseCount = $phase.Completions
+            if ($phaseCount) {
+                $phaseAvgUs = [math]::Round($phaseSumUs / $phaseCount, 1)
+            }
+            $phaseP50Us = Get-HistogramPercentileUs -Buckets $phaseBuckets -Fraction 0.50
+            $phaseP99Us = Get-HistogramPercentileUs -Buckets $phaseBuckets -Fraction 0.99
+        }
+        $phaseValues[$prefix + 'AvgUs'] = $phaseAvgUs
+        $phaseValues[$prefix + 'P50Us'] = $phaseP50Us
+        $phaseValues[$prefix + 'P99Us'] = $phaseP99Us
+        $phaseValues[$prefix + 'SumUs'] = $phaseSumUs
+        $phaseValues[$prefix + 'Count'] = $phaseCount
+        $phaseValues[$prefix + 'Buckets'] = $phaseBuckets
+    }
+
+    $queue = [ordered]@{
         Queue               = $Record.Index
         Reads               = $Record.Reads
         Writes              = $Record.Writes
@@ -640,7 +740,15 @@ function New-QueueObject {
         Slow30s             = $Record.Slow30s
         LatencyBuckets      = $Record.LatencyBuckets
         StatusHistogram     = $Record.StatusHistogram
+        KickCount           = $Record.KickCount
+        KickSkippedCount    = $Record.KickSkippedCount
+        WakeupCount         = $Record.WakeupCount
+        EmptyWakeupCount    = $Record.EmptyWakeupCount
     }
+    foreach ($name in $phaseValues.Keys) {
+        $queue[$name] = $phaseValues[$name]
+    }
+    return [PSCustomObject]$queue
 }
 
 # --- Per-target counters ------------------------------------------------------
@@ -821,7 +929,7 @@ function New-QueueTotals {
     )
     # Start a zeroed totals accumulator. Counter fields start at zero; the ages start
     # at $null because no queue has contributed one yet.
-    return [PSCustomObject]@{
+    $totals = [ordered]@{
         Reads               = [uint64]0
         Writes              = [uint64]0
         Flushes             = [uint64]0
@@ -844,7 +952,23 @@ function New-QueueTotals {
         Slow30s             = [uint64]0
         LatencyBuckets      = New-Object -TypeName 'uint64[]' -ArgumentList $LatencyBuckets
         StatusHistogram     = New-Object -TypeName 'uint64[]' -ArgumentList $StatusSlots
+        KickCount           = [uint64]0
+        KickSkippedCount    = [uint64]0
+        WakeupCount         = [uint64]0
+        EmptyWakeupCount    = [uint64]0
     }
+    for ($p = 0; $p -lt $STOR_TELEMETRY_PHASE_COUNT; $p++) {
+        $prefix = $PhasePropertyPrefixes[$p]
+        $totals[$prefix + 'Buckets'] = New-Object -TypeName 'uint64[]' -ArgumentList $LatencyBuckets
+        $totals[$prefix + 'AvgUs'] = $null
+        $totals[$prefix + 'P50Us'] = $null
+        $totals[$prefix + 'P99Us'] = $null
+        $totals[$prefix + 'SumUs'] = [uint64]0
+        $totals[$prefix + 'Count'] = [uint64]0
+    }
+    # An ordered hashtable, not a PSCustomObject: Get-QueueTotals and Add-QueueToTotals address the
+    # phase fields by a computed name, which only supports indexed writes on a dictionary.
+    return $totals
 }
 
 function Add-QueueToTotals {
@@ -867,6 +991,25 @@ function Add-QueueToTotals {
     $Totals.Slow1s = $Totals.Slow1s + $Queue.Slow1s
     $Totals.Slow5s = $Totals.Slow5s + $Queue.Slow5s
     $Totals.Slow30s = $Totals.Slow30s + $Queue.Slow30s
+    $Totals.KickCount = $Totals.KickCount + $Queue.KickCount
+    $Totals.KickSkippedCount = $Totals.KickSkippedCount + $Queue.KickSkippedCount
+    $Totals.WakeupCount = $Totals.WakeupCount + $Queue.WakeupCount
+    $Totals.EmptyWakeupCount = $Totals.EmptyWakeupCount + $Queue.EmptyWakeupCount
+
+    # Phase counts and sums add up; a version-1 queue has no phase buckets to sum.
+    for ($p = 0; $p -lt $STOR_TELEMETRY_PHASE_COUNT; $p++) {
+        $prefix = $PhasePropertyPrefixes[$p]
+        $sumName = $prefix + 'SumUs'
+        $countName = $prefix + 'Count'
+        $bucketsName = $prefix + 'Buckets'
+        $Totals[$sumName] = $Totals[$sumName] + $Queue.$sumName
+        $Totals[$countName] = $Totals[$countName] + $Queue.$countName
+        if ($null -ne $Queue.$bucketsName) {
+            for ($i = 0; $i -lt $Totals[$bucketsName].Length; $i++) {
+                $Totals[$bucketsName][$i] = $Totals[$bucketsName][$i] + ($Queue.$bucketsName)[$i]
+            }
+        }
+    }
 
     # Oldest request across the queues: keep the largest age.
     if ($null -ne $Queue.OldestInFlightAgeUs -and
@@ -920,7 +1063,26 @@ function Get-QueueTotals {
     $totalP50Us = Get-HistogramPercentileUs -Buckets $totals.LatencyBuckets -Fraction 0.50
     $totalP99Us = Get-HistogramPercentileUs -Buckets $totals.LatencyBuckets -Fraction 0.99
 
-    return [PSCustomObject]@{
+    $totalPhaseValues = [ordered]@{}
+    for ($p = 0; $p -lt $STOR_TELEMETRY_PHASE_COUNT; $p++) {
+        $prefix = $PhasePropertyPrefixes[$p]
+        $phaseSumUs = $totals[$prefix + 'SumUs']
+        $phaseCount = $totals[$prefix + 'Count']
+        $phaseAvgUs = $null
+        if ($phaseCount) {
+            $phaseAvgUs = [math]::Round($phaseSumUs / $phaseCount, 1)
+        }
+        $totalPhaseValues[$prefix + 'Buckets'] = $totals[$prefix + 'Buckets']
+        $totalPhaseValues[$prefix + 'AvgUs'] = $phaseAvgUs
+        $totalPhaseValues[$prefix + 'P50Us'] =
+            Get-HistogramPercentileUs -Buckets $totals[$prefix + 'Buckets'] -Fraction 0.50
+        $totalPhaseValues[$prefix + 'P99Us'] =
+            Get-HistogramPercentileUs -Buckets $totals[$prefix + 'Buckets'] -Fraction 0.99
+        $totalPhaseValues[$prefix + 'SumUs'] = $phaseSumUs
+        $totalPhaseValues[$prefix + 'Count'] = $phaseCount
+    }
+
+    $total = [ordered]@{
         Queue               = 'Total'
         Reads               = $totals.Reads
         Writes              = $totals.Writes
@@ -947,7 +1109,15 @@ function Get-QueueTotals {
         P99Us               = $totalP99Us
         LatencyBuckets      = $totals.LatencyBuckets
         StatusHistogram     = $totals.StatusHistogram
+        KickCount           = $totals.KickCount
+        KickSkippedCount    = $totals.KickSkippedCount
+        WakeupCount         = $totals.WakeupCount
+        EmptyWakeupCount    = $totals.EmptyWakeupCount
     }
+    foreach ($name in $totalPhaseValues.Keys) {
+        $total[$name] = $totalPhaseValues[$name]
+    }
+    return [PSCustomObject]$total
 }
 
 # --- Per-status counts and the final result -----------------------------------
@@ -1176,8 +1346,21 @@ function Write-TelemetrySummary {
     # this function only shows the order of the output.
     Write-AdapterInfo $T
     Write-QueueTables -Queues $T.Queues -Total $T.Total
+    Write-PhaseLatencyLine -T $T
     Write-TargetTables -Targets $T.Targets
     Write-StatusLine -Status $T.Status
+}
+
+function Write-PhaseLatencyLine {
+    param($T)
+    # One line with the average cost of each phase. Version 1 has no phase samples, so it prints
+    # nothing; the existing output stays unchanged for that driver.
+    if ($T.Version -lt 3 -or -not $T.Total.UsedToCompleteCount) {
+        return
+    }
+    Write-Host ("latency split: submit->kick {0}, device {1}, complete {2} (averages)" -f
+                (Format-Us $T.Total.SubmitToKickAvgUs), (Format-Us $T.Total.KickToUsedAvgUs),
+                (Format-Us $T.Total.UsedToCompleteAvgUs))
 }
 
 function Write-AdapterInfo {

@@ -254,8 +254,9 @@ over WMI — the `root\wmi` class `VioScsiTelemetryGuid`, whose `GetChunk` metho
 the driver's live `STOR_TELEMETRY` block in chunks of up to 4096 bytes — and prints a
 summary. The block is a header, a queue table sized for the adapter's maximum number of
 queues (`QueueCapacity`), a per-queue shard of target counters for the first `QueueTargetCount`
-target IDs, and a table of 256 targets. It needs a vioscsi driver with telemetry version 1, and
-must be run as Administrator.
+target IDs, and a table of 256 targets. It accepts a vioscsi driver with telemetry version 1 or 3
+(version 2 was an intermediate experimental layout and is rejected), and must be run as
+Administrator.
 
 Telemetry updates are enabled by default. A DWORD `TelemetryEnabled` under
 `HKLM\SYSTEM\CurrentControlSet\Services\vioscsi\Parameters\Device` sets the boot default: 0
@@ -320,6 +321,22 @@ The latency histogram has 40 power-of-two buckets, bucket N covering [2^N, 2^(N+
 up. The status histogram has 16 slots per queue. The block lists the SRB status each slot
 counts in its header (`StatusCodes`), SUCCESS, PENDING, ABORTED, ERROR, BUSY and so on, with the
 last slot, shown as `OTHER`, counting every other status.
+
+Telemetry version 3 (the current layout) splits the end-to-end latency into three per-queue phase
+histograms, each with the same 40 buckets plus count/sum/min/max:
+
+- **submit** (`SubmitToKick*`): `VioScsiBuildIo` to the virtqueue doorbell (kick).
+- **device** (`KickToUsed*`): kick to the used-ring entry becoming visible in `ProcessQueue`
+  (ISR or DPC). This is the time spent in QEMU and the host.
+- **complete** (`UsedToComplete*`): used-ring entry to `CompleteRequest`.
+
+They are sampled at slightly different clock reads, so the three values need not add up exactly to
+the end-to-end latency. The summary prints one average line for them when the driver is version 3;
+version 1 blobs still parse, with the phase fields null or zero. Version 3 also appends four
+per-queue counters: `KickCount` (doorbell rung), `KickSkippedCount` (`virtqueue_kick_prepare()`
+said no notify was needed), `WakeupCount` (`ProcessQueue()` calls) and `EmptyWakeupCount`
+(`ProcessQueue()` calls that popped no used-ring entry). These are visible on the `-PassThru` queue and
+`Total` objects.
 
 ## Usage
 

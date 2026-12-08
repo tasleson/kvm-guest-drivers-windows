@@ -77,7 +77,12 @@ var MODULE = "vioscsi";
 var DIRECTORY_SYMBOL = "VioScsiTelemetryDirectory";
 var TELEMETRY_POINTER_TYPE = "_STOR_TELEMETRY *";
 var STOR_TELEMETRY_MAGIC = 0x53505331;
-var STOR_TELEMETRY_VERSION = 1;
+// Accepted telemetry versions. Version 1 has the original 608-byte queue record; version 3
+// appends the submit/device/complete phase histograms and the kick/wakeup counters. Version 2 was
+// an intermediate experimental layout and is rejected rather than misread.
+var STOR_TELEMETRY_MIN_VERSION = 1;
+var STOR_TELEMETRY_MAX_VERSION = 3;
+var STOR_TELEMETRY_VERSION_V2 = 2;
 var VIOSCSI_TELEMETRY_DIRECTORY_VERSION = 1;
 var MAX_CPU = 256; // upper bound on QueueCount/QueueCapacity (the driver sizes the table by max_queues)
 var MAX_TARGETS = 256; // entries in the target table (STOR_TELEMETRY_MAX_TARGETS)
@@ -90,11 +95,16 @@ var VIOSCSI_TELEMETRY_DIRECTORY_MAGIC = 0x44545356; // 'VSTD'
 // StatusCodes[StatusSlots] UCHARs.
 var HEADER_ULONGS = 16;
 var STATUS_CODES_OFFSET = 144; // StatusCodes[StatusSlots] follows the fixed part, HeaderSize is 160
-// Exact version-1 layout sizes, enforced by C_ASSERT in vioscsi.h. A layout change must
-// bump STOR_TELEMETRY_VERSION; these checks reject a driver whose layout differs.
+// Exact layout sizes per telemetry version, enforced by C_ASSERT in vioscsi.h. A layout change
+// must bump STOR_TELEMETRY_VERSION; these checks reject a driver whose layout differs.
 var STOR_TELEMETRY_HEADER_SIZE = 160;
-var STOR_TELEMETRY_QUEUE_SIZE = 608;
+var STOR_TELEMETRY_QUEUE_SIZE_V1 = 608;
+var STOR_TELEMETRY_QUEUE_SIZE_V3 = 1696;
 var STOR_TELEMETRY_TARGET_SIZE = 184;
+// STOR_TELEMETRY_PHASE_COUNT: one phase histogram per request that reached the virtqueue, appended
+// to QUEUE_TELEMETRY by version 3, then the kick and wakeup counters.
+var STOR_TELEMETRY_PHASE_COUNT = 3;
+var PHASE_PREFIXES = ["SubmitToKick", "KickToUsed", "UsedToComplete"];
 // Block layout: [header][Queues[QueueCapacity]][QueueTargets[QueueCapacity][QueueTargetCount]]
 // [Targets[TargetCount]]. The per-queue target shards reuse the TARGET_TELEMETRY layout; their
 // counters are aggregated into the shared target table when a read starts (driver side), so a
@@ -127,7 +137,8 @@ var KUSER_INTERRUPT_TIME_OFFSET = 8;
 // A request outstanding this long is flagged in the summary.
 var STALL_WARN_US = 5000000;
 // Sanity bounds for header-described sizes in the raw path, so a corrupt header can't make
-// the script read megabytes per queue. The driver's own values are HeaderSize 160, QueueSize 608,
+// the script read megabytes per queue. The driver's own values are HeaderSize 160, QueueSize 608
+// (version 1) or 1696 (version 3),
 // TargetSize == QueueTargetSize 184, QueueTargetsOffset = HeaderSize + QueueCapacity * QueueSize,
 // and TargetsOffset = QueueTargetsOffset + QueueCapacity * QueueTargetCount * QueueTargetSize.
 var RAW_MAX_ARRAY_SLOTS = 256;
@@ -324,6 +335,21 @@ function addLatencyStats(row) {
     return row;
 }
 
+// Adds the average and percentiles of one phase (prefix is a PHASE_PREFIXES entry). A version-1
+// record has null phase buckets and zero samples, so the average and percentiles stay null.
+function addPhaseLatencyStats(row, prefix) {
+    var count = row[prefix + "Count"];
+    var buckets = row[prefix + "Buckets"];
+    if (count) {
+        row[prefix + "AvgUs"] = Math.round((row[prefix + "SumUs"] / count) * 10) / 10;
+    } else {
+        row[prefix + "AvgUs"] = null;
+    }
+    row[prefix + "P50Us"] = buckets ? percentileUs(buckets, 0.50) : null;
+    row[prefix + "P99Us"] = buckets ? percentileUs(buckets, 0.99) : null;
+    return row;
+}
+
 // A target is reported (and shown by default) once it has seen any I/O, a refusal or a reset.
 // Mirrors StorPerfTargetActive() in the driver.
 function isTargetActive(t) {
@@ -405,6 +431,8 @@ function summarize(source, header, queues, targets, typed) {
     var total = { Queue: "Total", MinUs: 0, MaxUs: 0, InFlightHwm: 0 };
     var i;
     var j;
+    var k;
+    var prefix;
     var now;
     var nowSource;
     var q;
@@ -437,12 +465,29 @@ function summarize(source, header, queues, targets, typed) {
     for (i = 0; i < header.StatusSlots; i++) {
         total.StatusHistogram.push(0);
     }
+    total.KickCount = 0;
+    total.KickSkippedCount = 0;
+    total.WakeupCount = 0;
+    total.EmptyWakeupCount = 0;
+    for (i = 0; i < STOR_TELEMETRY_PHASE_COUNT; i++) {
+        prefix = PHASE_PREFIXES[i];
+        total[prefix + "Buckets"] = [];
+        for (j = 0; j < header.LatencyBuckets; j++) {
+            total[prefix + "Buckets"].push(0);
+        }
+        total[prefix + "Count"] = 0;
+        total[prefix + "SumUs"] = 0;
+    }
     for (i = 0; i < queues.length; i++) {
         q = queues[i];
         for (j = 0; j < COUNTER_FIELDS.length; j++) {
             field = COUNTER_FIELDS[j];
             total[field] += q[field];
         }
+        total.KickCount += q.KickCount;
+        total.KickSkippedCount += q.KickSkippedCount;
+        total.WakeupCount += q.WakeupCount;
+        total.EmptyWakeupCount += q.EmptyWakeupCount;
         q.OldestInFlightAgeUs = ageUs(now, q.OldestInFlightTime);
         q.LastCompletionAgeUs = ageUs(now, q.LastCompletionTime);
         q.MaxLatencyAgeUs = ageUs(now, q.MaxLatencyTime);
@@ -474,8 +519,21 @@ function summarize(source, header, queues, targets, typed) {
         for (j = 0; j < q.StatusHistogram.length; j++) {
             total.StatusHistogram[j] += q.StatusHistogram[j];
         }
+        for (j = 0; j < STOR_TELEMETRY_PHASE_COUNT; j++) {
+            prefix = PHASE_PREFIXES[j];
+            total[prefix + "Count"] += q[prefix + "Count"];
+            total[prefix + "SumUs"] += q[prefix + "SumUs"];
+            if (q[prefix + "Buckets"]) {
+                for (k = 0; k < q[prefix + "Buckets"].length; k++) {
+                    total[prefix + "Buckets"][k] += q[prefix + "Buckets"][k];
+                }
+            }
+        }
     }
     addLatencyStats(total);
+    for (i = 0; i < STOR_TELEMETRY_PHASE_COUNT; i++) {
+        addPhaseLatencyStats(total, PHASE_PREFIXES[i]);
+    }
     summarizeTargets(targets, now, header.TargetScanTime);
 
     status = {};
@@ -518,9 +576,13 @@ function checkMagicAndVersion(source, magic, version) {
     if (magic !== STOR_TELEMETRY_MAGIC) {
         throw new Error(source + ": bad telemetry magic " + hex(magic));
     }
-    if (version !== STOR_TELEMETRY_VERSION) {
+    if (version === STOR_TELEMETRY_VERSION_V2) {
+        throw new Error(source + ": telemetry version 2 is an intermediate experimental layout " +
+                        "and is not supported (need version 1 or " + STOR_TELEMETRY_MAX_VERSION + ")");
+    }
+    if (version < STOR_TELEMETRY_MIN_VERSION || version > STOR_TELEMETRY_MAX_VERSION) {
         throw new Error(source + ": telemetry version " + version + " is not supported (need " +
-                        STOR_TELEMETRY_VERSION + ")");
+                        STOR_TELEMETRY_MIN_VERSION + ".." + STOR_TELEMETRY_MAX_VERSION + ")");
     }
 }
 
@@ -562,6 +624,10 @@ function readRawHeader(address, source, strict) {
     var expectedTargetsOffset;
     var minHeaderSize;
     var queueSlots;
+    var expectedQueueSize;
+    var phaseSlotCount;
+    var phaseStartSlot;
+    var phaseCountersSlot;
     var header;
     var fields;
     var values;
@@ -591,12 +657,16 @@ function readRawHeader(address, source, strict) {
     }
 
     checkMagicAndVersion(source, magic, version);
-    // Version 1 has exactly one layout. A different size means this block cannot be parsed
-    // with the offsets below, even if its version says otherwise.
-    if (headerSize !== STOR_TELEMETRY_HEADER_SIZE || queueSize !== STOR_TELEMETRY_QUEUE_SIZE ||
+    // Each accepted version has exactly one QUEUE_TELEMETRY layout. A different size means this
+    // block cannot be parsed with the offsets below, even if its version says otherwise.
+    expectedQueueSize = STOR_TELEMETRY_QUEUE_SIZE_V1;
+    if (version >= 3) {
+        expectedQueueSize = STOR_TELEMETRY_QUEUE_SIZE_V3;
+    }
+    if (headerSize !== STOR_TELEMETRY_HEADER_SIZE || queueSize !== expectedQueueSize ||
         targetSize !== STOR_TELEMETRY_TARGET_SIZE || queueTargetSize !== STOR_TELEMETRY_TARGET_SIZE) {
-        throw new Error(source + ": telemetry version " + STOR_TELEMETRY_VERSION + " requires HeaderSize=" +
-                        STOR_TELEMETRY_HEADER_SIZE + " QueueSize=" + STOR_TELEMETRY_QUEUE_SIZE +
+        throw new Error(source + ": telemetry version " + version + " requires HeaderSize=" +
+                        STOR_TELEMETRY_HEADER_SIZE + " QueueSize=" + expectedQueueSize +
                         " TargetSize=" + STOR_TELEMETRY_TARGET_SIZE + " QueueTargetSize=" +
                         STOR_TELEMETRY_TARGET_SIZE + ", got HeaderSize=" + headerSize +
                         " QueueSize=" + queueSize + " TargetSize=" + targetSize +
@@ -619,12 +689,27 @@ function readRawHeader(address, source, strict) {
         throw implausible("HeaderSize " + headerSize + " is not a multiple of 8 in " + minHeaderSize + ".." +
                           RAW_MAX_HEADER_SIZE);
     }
-    // The queue and target struct sizes are fixed by version 1; only a subset of their fields is read.
+    // The queue and target struct sizes are fixed per version; only a subset of their fields is
+    // read from the version-1 part.
     queueSlots = QUEUE_COUNTER_SLOTS + latencyBuckets + QUEUE_LATENCY_SLOTS + statusSlots +
                  QUEUE_TRAILER_SLOTS + QUEUE_TAIL_SLOTS;
     if (queueSize < queueSlots * 8 || queueSize > RAW_MAX_QUEUE_SIZE || queueSize % 8 !== 0) {
         throw implausible("QueueSize " + queueSize + " is not a multiple of 8 in " + queueSlots * 8 + ".." +
                           RAW_MAX_QUEUE_SIZE);
+    }
+    // Version 3 appends STOR_TELEMETRY_PHASE_COUNT LATENCY_STATS records (each 32 bytes of
+    // Count/SumUs/MinUs/MaxUs after LatencyBuckets ULONG64 buckets) and four counters. Validate
+    // that the appended region starts exactly where the version-1 record ended.
+    phaseSlotCount = 0;
+    phaseStartSlot = 0;
+    phaseCountersSlot = 0;
+    if (version >= 3) {
+        phaseSlotCount = (32 + 8 * latencyBuckets) / 8;
+        phaseCountersSlot = queueSize / 8 - 4;
+        phaseStartSlot = phaseCountersSlot - STOR_TELEMETRY_PHASE_COUNT * phaseSlotCount;
+        if (phaseStartSlot !== queueSlots) {
+            throw implausible("version 3 phase records start at slot " + phaseStartSlot + ", expected " + queueSlots);
+        }
     }
     if (queueCount > MAX_CPU) {
         throw implausible("QueueCount " + queueCount + " exceeds " + MAX_CPU);
@@ -664,7 +749,8 @@ function readRawHeader(address, source, strict) {
         QueueCapacity: queueCapacity, TargetSize: targetSize, TargetCount: targetCount,
         TargetsOffset: targetsOffset, QueueTargetSize: queueTargetSize,
         QueueTargetCount: queueTargetCount, QueueTargetsOffset: queueTargetsOffset,
-        LatencyBuckets: latencyBuckets, StatusSlots: statusSlots, QueueSlots: queueSlots
+        LatencyBuckets: latencyBuckets, StatusSlots: statusSlots, QueueSlots: queueSize / 8,
+        PhaseSlotCount: phaseSlotCount, PhaseStartSlot: phaseStartSlot, PhaseCountersSlot: phaseCountersSlot
     };
     fields = RESET_FIELDS.concat(HEADER_TAIL_FIELDS);
     values = readValues(address.add(HEADER_ULONGS * 4), fields.length, 8);
@@ -686,6 +772,11 @@ function readRawQueue(address, index, header) {
     var status = latency + QUEUE_LATENCY_SLOTS;
     var trailer = status + header.StatusSlots;
     var tail = trailer + QUEUE_TRAILER_SLOTS;
+    var row;
+    var phaseStart;
+    var phaseCounters;
+    var p;
+    var prefix;
 
     function sliceValues(from, count) {
         var raw = v.slice(from, from + count);
@@ -697,7 +788,7 @@ function readRawQueue(address, index, header) {
         return out;
     }
 
-    return addLatencyStats({
+    row = {
         Queue: index,
         Reads: num(v[0]),
         Writes: num(v[1]),
@@ -720,8 +811,40 @@ function readRawQueue(address, index, header) {
         Slow1s: num(v[tail + 3]),
         Slow5s: num(v[tail + 4]),
         Slow30s: num(v[tail + 5]),
-        InFlight: low32(v[tail + 6]) // ULONG InFlightCount, then ULONG Reserved2
-    });
+        InFlight: low32(v[tail + 6]), // ULONG InFlightCount, then ULONG Reserved2
+        KickCount: 0,
+        KickSkippedCount: 0,
+        WakeupCount: 0,
+        EmptyWakeupCount: 0
+    };
+
+    // Version 3: the phase histograms start after the version-1 record, and the four counters
+    // fill the last 32 bytes of the record.
+    if (header.Version >= 3) {
+        phaseCounters = header.PhaseCountersSlot;
+        row.KickCount = num(v[phaseCounters]);
+        row.KickSkippedCount = num(v[phaseCounters + 1]);
+        row.WakeupCount = num(v[phaseCounters + 2]);
+        row.EmptyWakeupCount = num(v[phaseCounters + 3]);
+        for (p = 0; p < STOR_TELEMETRY_PHASE_COUNT; p++) {
+            phaseStart = header.PhaseStartSlot + p * header.PhaseSlotCount;
+            prefix = PHASE_PREFIXES[p];
+            row[prefix + "Buckets"] = sliceValues(phaseStart, header.LatencyBuckets);
+            row[prefix + "Count"] = num(v[phaseStart + header.LatencyBuckets]);
+            row[prefix + "SumUs"] = num(v[phaseStart + header.LatencyBuckets + 1]);
+        }
+    } else {
+        for (p = 0; p < STOR_TELEMETRY_PHASE_COUNT; p++) {
+            prefix = PHASE_PREFIXES[p];
+            row[prefix + "Buckets"] = null;
+            row[prefix + "Count"] = 0;
+            row[prefix + "SumUs"] = 0;
+        }
+    }
+    for (p = 0; p < STOR_TELEMETRY_PHASE_COUNT; p++) {
+        addPhaseLatencyStats(row, PHASE_PREFIXES[p]);
+    }
+    return addLatencyStats(row);
 }
 
 // The entries are located by the header (TargetsOffset/TargetSize), and each says which target it
@@ -1518,6 +1641,11 @@ function printAdapters(adapters, all, emptyMessage) {
         log("");
         log("Stall indicators (ages relative to " + (a.AgesRelativeTo || "an unknown time") + "):");
         fmtTable(STALL_COLUMNS, rows);
+        if (a.Version >= 3 && a.Total.UsedToCompleteCount) {
+            log("latency split: submit->kick " + fmtUs(a.Total.SubmitToKickAvgUs) +
+                ", device " + fmtUs(a.Total.KickToUsedAvgUs) +
+                ", complete " + fmtUs(a.Total.UsedToCompleteAvgUs) + " (averages)");
+        }
         for (j = 0; j < a.Queues.length; j++) {
             queue = a.Queues[j];
             if (queue.InFlight && queue.OldestInFlightAgeUs !== null && queue.OldestInFlightAgeUs >= STALL_WARN_US) {

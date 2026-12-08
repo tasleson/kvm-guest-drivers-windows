@@ -510,6 +510,27 @@ VioScsiFindAdapter(IN PVOID DeviceExtension,
     adaptExt->resp_time = 0;
     VioScsiReadRegistryParameter(DeviceExtension, REGISTRY_RESP_TIME_LIMIT, FIELD_OFFSET(ADAPTER_EXTENSION, resp_time));
 
+    // Performance experiments. Defaults keep the original behavior; each can
+    // be enabled per adapter from Parameters\Device without a new build.
+    adaptExt->slot_lookup = 0;
+    VioScsiReadRegistryParameter(DeviceExtension, REGISTRY_SLOT_LOOKUP, FIELD_OFFSET(ADAPTER_EXTENSION, slot_lookup));
+    adaptExt->queue_striping = 0;
+    VioScsiReadRegistryParameter(DeviceExtension,
+                                 REGISTRY_QUEUE_STRIPING,
+                                 FIELD_OFFSET(ADAPTER_EXTENSION, queue_striping));
+    adaptExt->opt_dpc_current_cpu = 0;
+    VioScsiReadRegistryParameter(DeviceExtension,
+                                 REGISTRY_DPC_CURRENT_CPU,
+                                 FIELD_OFFSET(ADAPTER_EXTENSION, opt_dpc_current_cpu));
+    adaptExt->opt_complete_startio = 0;
+    VioScsiReadRegistryParameter(DeviceExtension,
+                                 REGISTRY_COMPLETE_DURING_STARTIO,
+                                 FIELD_OFFSET(ADAPTER_EXTENSION, opt_complete_startio));
+    adaptExt->populate_affinity = 0;
+    VioScsiReadRegistryParameter(DeviceExtension,
+                                 REGISTRY_POPULATE_AFFINITY,
+                                 FIELD_OFFSET(ADAPTER_EXTENSION, populate_affinity));
+
     RhelDbgPrint(TRACE_LEVEL_INFORMATION, " Queues %d CPUs %d\n", adaptExt->num_queues, num_cpus);
 
     /* Figure out the maximum number of queues we will ever need to set up. Note that this may
@@ -530,6 +551,7 @@ VioScsiFindAdapter(IN PVOID DeviceExtension,
             adaptExt->num_queues = max_queues;
         }
     }
+    adaptExt->max_queues = max_queues;
 
     /* This function is our only chance to allocate memory for the driver; allocations are not
      * possible later on. Even worse, the only allocation mechanism guaranteed to work in all
@@ -594,6 +616,15 @@ VioScsiFindAdapter(IN PVOID DeviceExtension,
     else
     {
         adaptExt->queue_depth = queueLength / ConfigInfo->NumberOfPhysicalBreaks - 1;
+    }
+    // O(1) completion slot tables: one pointer and one free-stack entry per
+    // possible in-flight request, for every queue the adapter may ever use.
+    if (!adaptExt->dump_mode && adaptExt->slot_lookup)
+    {
+        adaptExt->poolAllocationSize +=
+            (ULONGLONG)max_queues *
+            (ROUND_TO_CACHE_LINES(sizeof(PSRB_EXTENSION) * adaptExt->queue_depth) +
+             ROUND_TO_CACHE_LINES(sizeof(ULONG) * adaptExt->queue_depth));
     }
     ConfigInfo->MaxIOsPerLun = adaptExt->queue_depth * adaptExt->num_queues;
     ConfigInfo->InitialLunQueueDepth = ConfigInfo->MaxIOsPerLun;
@@ -835,6 +866,7 @@ VioScsiHwInitialize(IN PVOID DeviceExtension)
     PADAPTER_EXTENSION adaptExt = (PADAPTER_EXTENSION)DeviceExtension;
     ULONG i;
     ULONG index;
+    ULONG j;
 
     PERF_CONFIGURATION_DATA perfData = {0};
     ULONG status = STOR_STATUS_SUCCESS;
@@ -915,6 +947,45 @@ VioScsiHwInitialize(IN PVOID DeviceExtension)
             // poolOffset 0 on every HwInitialize, so this block must sit past them, and being
             // allocated once its counters survive ScsiRestartAdapter.
             TelemetryInit(adaptExt);
+            // Completion slot tables are carved once, for every queue index the
+            // adapter may ever use. If either carve fails, that queue keeps
+            // SlotTable == NULL and falls back to the list scan.
+            for (i = 0; adaptExt->slot_lookup && i < adaptExt->max_queues; ++i)
+            {
+                element = &adaptExt->processing_srbs[i];
+                element->SlotTable = (PSRB_EXTENSION *)VioScsiPoolAlloc(
+                    DeviceExtension, sizeof(PSRB_EXTENSION) * adaptExt->queue_depth);
+                element->FreeStack = (PULONG)VioScsiPoolAlloc(DeviceExtension,
+                                                              sizeof(ULONG) * adaptExt->queue_depth);
+                if (element->SlotTable == NULL || element->FreeStack == NULL)
+                {
+                    element->SlotTable = NULL;
+                    element->FreeStack = NULL;
+                    element->SlotCount = 0;
+                    element->FreeCount = 0;
+                }
+                else
+                {
+                    element->SlotCount = adaptExt->queue_depth;
+                }
+            }
+        }
+    }
+
+    // The lists above were just emptied, so every slot is free again. Reset the
+    // tables on every HwInitialize, including an adapter restart.
+    for (i = 0; i < adaptExt->max_queues; ++i)
+    {
+        element = &adaptExt->processing_srbs[i];
+        element->FreeCount = 0;
+        if (element->SlotTable != NULL && element->FreeStack != NULL)
+        {
+            RtlZeroMemory(element->SlotTable, sizeof(PSRB_EXTENSION) * element->SlotCount);
+            for (j = 0; j < element->SlotCount; ++j)
+            {
+                element->FreeStack[j] = j;
+            }
+            element->FreeCount = element->SlotCount;
         }
     }
 
@@ -993,6 +1064,25 @@ VioScsiHwInitialize(IN PVOID DeviceExtension)
                     {
                         RtlZeroMemory((PCHAR)adaptExt->pmsg_affinity,
                                       sizeof(GROUP_AFFINITY) * ((ULONGLONG)adaptExt->num_queues + 3));
+                        if (adaptExt->populate_affinity)
+                        {
+                            ULONG cpus = KeQueryActiveProcessorCountEx(0);
+
+                            if (cpus == 0)
+                            {
+                                cpus = 1;
+                            }
+                            for (i = 0; i < adaptExt->num_queues; ++i)
+                            {
+                                ULONG message = perfData.FirstRedirectionMessageNumber + i;
+                                ULONG cpu = i % cpus;
+
+                                adaptExt->pmsg_affinity[message].Group =
+                                    (USHORT)(cpu / (8 * sizeof(KAFFINITY)));
+                                adaptExt->pmsg_affinity[message].Mask =
+                                    (KAFFINITY)1 << (cpu % (8 * sizeof(KAFFINITY)));
+                            }
+                        }
                         adaptExt->perfFlags |= STOR_PERF_ADV_CONFIG_LOCALITY;
                         perfData.MessageTargets = adaptExt->pmsg_affinity;
                         if (CHECKFLAG(perfData.Flags, STOR_PERF_CONCURRENT_CHANNELS))
@@ -1002,13 +1092,15 @@ VioScsiHwInitialize(IN PVOID DeviceExtension)
                         }
                     }
                 }
-                if (CHECKFLAG(perfData.Flags, STOR_PERF_DPC_REDIRECTION_CURRENT_CPU))
+                if (adaptExt->opt_dpc_current_cpu &&
+                    CHECKFLAG(perfData.Flags, STOR_PERF_DPC_REDIRECTION_CURRENT_CPU))
                 {
-                    //                    adaptExt->perfFlags |= STOR_PERF_DPC_REDIRECTION_CURRENT_CPU;
+                    adaptExt->perfFlags |= STOR_PERF_DPC_REDIRECTION_CURRENT_CPU;
                 }
-                if (CHECKFLAG(perfData.Flags, STOR_PERF_OPTIMIZE_FOR_COMPLETION_DURING_STARTIO))
+                if (adaptExt->opt_complete_startio &&
+                    CHECKFLAG(perfData.Flags, STOR_PERF_OPTIMIZE_FOR_COMPLETION_DURING_STARTIO))
                 {
-                    //                    adaptExt->perfFlags |= STOR_PERF_OPTIMIZE_FOR_COMPLETION_DURING_STARTIO;
+                    adaptExt->perfFlags |= STOR_PERF_OPTIMIZE_FOR_COMPLETION_DURING_STARTIO;
                 }
                 perfData.Flags = adaptExt->perfFlags;
                 RhelDbgPrint(TRACE_LEVEL_INFORMATION,
@@ -1544,6 +1636,7 @@ VioScsiUnitControl(IN PVOID DeviceExtension, IN SCSI_UNIT_CONTROL_TYPE ControlTy
                                          SRB_LUN(currSrb));
                             RemoveEntryList(entry);
                             element->srb_cnt--;
+                            RequestSlotRelease(element, currSrbExt);
                             if (telemetryActive)
                             {
                                 StorPerfSyncInFlight(StorPerfQueue(adaptExt->Telemetry, index), element);
@@ -1705,6 +1798,9 @@ VioScsiBuildIo(IN PVOID DeviceExtension, IN PSCSI_REQUEST_BLOCK Srb)
     // reaches the virtqueue isn't treated as submitted (see RecordIoCompletionStats).
     srbExt->time = 0;
     srbExt->SubmitTime = 0;
+    srbExt->KickTime = 0;
+    srbExt->UsedTime = 0;
+    srbExt->Slot = REQUEST_SLOT_INVALID;
     // Only stamped when someone uses it, to keep the QPC call off the path while telemetry is off.
     // So a request built while telemetry is off and resp_time is unset completes without
     // RecordIoCompletionStats even if SetEnabled(1) ran in between (no read/write or status counts
@@ -1764,6 +1860,9 @@ VOID ProcessQueue(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOOLEAN isr)
     struct virtqueue *vq;
     PSRB_EXTENSION srbExt = NULL;
     BOOLEAN telemetryActive;
+    PQUEUE_TELEMETRY queueStats = NULL;
+    ULONGLONG usedTime = 0;
+    ULONG poppedCount = 0;
 
     ENTER_FN();
 
@@ -1779,31 +1878,79 @@ VOID ProcessQueue(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOOLEAN isr)
 
     // Snapshot under the queue lock so this matches the state TelemetryResyncInFlight sees.
     telemetryActive = TelemetryActive(adaptExt);
+    if (telemetryActive)
+    {
+        queueStats = StorPerfQueue(adaptExt->Telemetry, index - VIRTIO_SCSI_REQUEST_QUEUE_0);
+        if (queueStats != NULL)
+        {
+            InterlockedIncrement64((PLONG64)&queueStats->WakeupCount);
+        }
+    }
 
     do
     {
         virtqueue_disable_cb(vq);
+        if (telemetryActive)
+        {
+            // One sample per drain batch: every used-ring entry popped by the loop below is
+            // stamped with the time this batch started. virtqueue_enable_cb() can send the loop
+            // around to drain entries that arrived later, so each pass samples again instead of
+            // reusing one timestamp for the whole call.
+            if (!StorPerfQueryCounter(DeviceExtension, &usedTime))
+            {
+                usedTime = 0;
+            }
+        }
         while ((srbId = (ULONG_PTR)virtqueue_get_buf(vq, &len)) != 0)
         {
-            PLIST_ENTRY le = NULL;
             BOOLEAN bFound = FALSE;
 
-            for (le = element->srb_list.Flink; le != &element->srb_list && !bFound; le = le->Flink)
+            poppedCount++;
+            if (adaptExt->slot_lookup && element->SlotTable != NULL)
             {
-                srbExt = CONTAINING_RECORD(le, SRB_EXTENSION, list_entry);
-                if (srbExt->id == srbId)
+                // The tag is the slot index plus one: one array load instead of
+                // walking the in-flight list for every completion.
+                ULONG completionSlot = (ULONG)(srbId - 1);
+
+                if (srbId != 0 && completionSlot < element->SlotCount)
                 {
-                    RemoveEntryList(le);
-                    bFound = TRUE;
-                    element->srb_cnt--;
-                    if (telemetryActive)
+                    srbExt = element->SlotTable[completionSlot];
+                    if (srbExt != NULL && srbExt->Slot == completionSlot)
                     {
-                        StorPerfSyncInFlight(StorPerfQueue(adaptExt->Telemetry, index - VIRTIO_SCSI_REQUEST_QUEUE_0),
-                                             element);
+                        RemoveEntryList(&srbExt->list_entry);
+                        element->srb_cnt--;
+                        RequestSlotRelease(element, srbExt);
+                        bFound = TRUE;
                     }
-                    StorPerfTargetRemoved(adaptExt->Telemetry, srbExt->QueueIndex, srbExt);
-                    break;
                 }
+            }
+            else
+            {
+                PLIST_ENTRY le = NULL;
+
+                for (le = element->srb_list.Flink; le != &element->srb_list && !bFound; le = le->Flink)
+                {
+                    srbExt = CONTAINING_RECORD(le, SRB_EXTENSION, list_entry);
+                    if (srbExt->id == srbId)
+                    {
+                        RemoveEntryList(le);
+                        element->srb_cnt--;
+                        RequestSlotRelease(element, srbExt);
+                        bFound = TRUE;
+                        break;
+                    }
+                }
+            }
+
+            if (bFound && telemetryActive)
+            {
+                srbExt->UsedTime = usedTime;
+                StorPerfSyncInFlight(StorPerfQueue(adaptExt->Telemetry, index - VIRTIO_SCSI_REQUEST_QUEUE_0),
+                                     element);
+            }
+            if (bFound)
+            {
+                StorPerfTargetRemoved(adaptExt->Telemetry, srbExt->QueueIndex, srbExt);
             }
 
             if (!bFound)
@@ -1819,6 +1966,11 @@ VOID ProcessQueue(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOOLEAN isr)
             }
         }
     } while (!virtqueue_enable_cb(vq));
+
+    if (telemetryActive && queueStats != NULL && poppedCount == 0)
+    {
+        InterlockedIncrement64((PLONG64)&queueStats->EmptyWakeupCount);
+    }
 
     VioScsiVQUnlock(DeviceExtension, MessageID, &queueLock, isr);
 
@@ -1868,6 +2020,7 @@ VOID CompletePendingRequestsOnReset(IN PVOID DeviceExtension)
                 {
                     PSRB_EXTENSION currSrbExt = CONTAINING_RECORD(entry, SRB_EXTENSION, list_entry);
                     PSCSI_REQUEST_BLOCK currSrb = currSrbExt->Srb;
+                    RequestSlotRelease(element, currSrbExt);
                     StorPerfTargetRemoved(adaptExt->Telemetry, currSrbExt->QueueIndex, currSrbExt);
                     if (currSrb)
                     {
@@ -2243,13 +2396,18 @@ static VOID RecordTargetCompletionStats(IN PADAPTER_EXTENSION adaptExt,
 
 VOID
 FORCEINLINE
-RecordIoCompletionStats(IN PADAPTER_EXTENSION adaptExt, IN PSRB_TYPE Srb, IN PSRB_EXTENSION srbExt, IN ULONGLONG ElapsedUs)
+RecordIoCompletionStats(IN PADAPTER_EXTENSION adaptExt,
+                        IN PSRB_TYPE Srb,
+                        IN PSRB_EXTENSION srbExt,
+                        IN ULONGLONG ElapsedUs,
+                        IN const ULONG64 *PhaseUs)
 {
     PQUEUE_TELEMETRY queueStats;
     PCDB cdb;
     ULONG dataLen;
     UCHAR maskedStatus;
     ULONG bucket;
+    ULONG phase;
     ULONGLONG now;
 
     if (SRB_FUNCTION(Srb) != SRB_FUNCTION_EXECUTE_SCSI || srbExt->QueueIndex >= adaptExt->num_queues)
@@ -2299,6 +2457,16 @@ RecordIoCompletionStats(IN PADAPTER_EXTENSION adaptExt, IN PSRB_TYPE Srb, IN PSR
                 if (ElapsedUs > STOR_TELEMETRY_SLOW_30S_US)
                 {
                     InterlockedIncrement64((PLONG64)&queueStats->Slow30sCount);
+                }
+            }
+        }
+        if (PhaseUs != NULL)
+        {
+            for (phase = 0; phase < STOR_TELEMETRY_PHASE_COUNT; phase++)
+            {
+                if (PhaseUs[phase] != STOR_TELEMETRY_PHASE_INVALID)
+                {
+                    StorPerfRecordLatency(&queueStats->PhaseLatency[phase], PhaseUs[phase]);
                 }
             }
         }
@@ -2366,10 +2534,48 @@ VOID CompleteRequest(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
         {
             ULONGLONG elapsed_us = ((counter.QuadPart - srbExt->time) * 1000000) / freq.QuadPart;
             ULONGLONG time_msec = elapsed_us / 1000;
+            ULONG64 frequency = (ULONG64)freq.QuadPart;
+            ULONG64 completed = (ULONG64)counter.QuadPart;
+            ULONG64 phaseUs[STOR_TELEMETRY_PHASE_COUNT] = {STOR_TELEMETRY_PHASE_INVALID,
+                                                           STOR_TELEMETRY_PHASE_INVALID,
+                                                           STOR_TELEMETRY_PHASE_INVALID};
+
+            // Split the latency into the guest submit path, the device, and the guest completion
+            // path. The end-to-end latency above starts at BuildIo and covers all three phases, but
+            // each phase samples the clock at a different point, so the three values need not add
+            // up exactly to elapsed_us. Unsigned differences: if a counter unexpectedly goes
+            // backwards, clamp that phase to 0 instead of reporting a huge value.
+            if (srbExt->time != 0 && srbExt->KickTime != 0 && srbExt->UsedTime != 0)
+            {
+                if (srbExt->KickTime >= srbExt->time)
+                {
+                    phaseUs[STOR_TELEMETRY_PHASE_SUBMIT] = (srbExt->KickTime - srbExt->time) * 1000000 / frequency;
+                }
+                else
+                {
+                    phaseUs[STOR_TELEMETRY_PHASE_SUBMIT] = 0;
+                }
+                if (srbExt->UsedTime >= srbExt->KickTime)
+                {
+                    phaseUs[STOR_TELEMETRY_PHASE_DEVICE] = (srbExt->UsedTime - srbExt->KickTime) * 1000000 / frequency;
+                }
+                else
+                {
+                    phaseUs[STOR_TELEMETRY_PHASE_DEVICE] = 0;
+                }
+                if (completed >= srbExt->UsedTime)
+                {
+                    phaseUs[STOR_TELEMETRY_PHASE_COMPLETE] = (completed - srbExt->UsedTime) * 1000000 / frequency;
+                }
+                else
+                {
+                    phaseUs[STOR_TELEMETRY_PHASE_COMPLETE] = 0;
+                }
+            }
 
             if (TelemetryActive(adaptExt))
             {
-                RecordIoCompletionStats(adaptExt, Srb, srbExt, elapsed_us);
+                RecordIoCompletionStats(adaptExt, Srb, srbExt, elapsed_us, phaseUs);
             }
 
             if (adaptExt->resp_time)

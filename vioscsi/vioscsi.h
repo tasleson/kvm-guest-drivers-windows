@@ -63,6 +63,11 @@ typedef struct VirtIOBufferDescriptor VIO_SG, *PVIO_SG;
 #define REGISTRY_ACTION_ON_RESET             "VioscsiActionOnReset"
 #define REGISTRY_RESP_TIME_LIMIT             "TraceResponseTime"
 #define REGISTRY_TELEMETRY_ENABLED           "TelemetryEnabled"
+#define REGISTRY_SLOT_LOOKUP                 "SlotLookup"
+#define REGISTRY_QUEUE_STRIPING              "QueueStriping"
+#define REGISTRY_DPC_CURRENT_CPU             "DpcRedirectionCurrentCpu"
+#define REGISTRY_COMPLETE_DURING_STARTIO     "CompletionDuringStartIo"
+#define REGISTRY_POPULATE_AFFINITY           "PopulateMessageAffinity"
 
 /* Feature Bits */
 #define VIRTIO_SCSI_F_INOUT                  0
@@ -267,7 +272,10 @@ typedef struct _SRB_EXTENSION
     ULONG_PTR id;
     ULONG QueueIndex;     // index into ADAPTER_EXTENSION.processing_srbs / Telemetry->Queues, set by SendSRB
     ULONGLONG SubmitTime; // StorPerfInterruptTime() when queued, 0 if never submitted; feeds OldestInFlightTime
+    ULONGLONG KickTime;   // raw StorPort performance counter after virtqueue_kick_prepare, 0 if none
+    ULONGLONG UsedTime;   // raw counter when ProcessQueue observed the used-ring entry, 0 if none
     ULONG TargetId; // SRB_TARGET_ID, set by VioScsiBuildIo; indexes the Telemetry target table (bounds-checked there)
+    ULONG Slot;     // O(1) completion slot, or REQUEST_SLOT_INVALID; set by SendSRB
     ULONG TelemetryCounted; // nonzero if counted in the in-flight counters; zeroed by VioScsiBuildIo
 } SRB_EXTENSION, *PSRB_EXTENSION;
 #pragma pack()
@@ -280,11 +288,21 @@ typedef struct
 } TMF_COMMAND, *PTMF_COMMAND;
 #pragma pack()
 
+#define REQUEST_SLOT_INVALID 0xFFFFFFFFu
+
 typedef struct _REQUEST_LIST
 {
     LIST_ENTRY srb_list;
     ULONG srb_cnt;
-    ULONG_PTR next_id;
+    ULONG_PTR next_id; // legacy monotonic tag, used when the slot lookup is disabled
+    // O(1) completion lookup: the virtio tag is Slot + 1. SlotTable[slot] is
+    // the request in flight in that slot; FreeStack holds the free slots.
+    // Both are carved once from the adapter pool and are NULL in dump mode or
+    // if the carve failed, in which case the old list scan is used.
+    PSRB_EXTENSION *SlotTable;
+    PULONG FreeStack;
+    ULONG FreeCount;
+    ULONG SlotCount;
 } REQUEST_LIST, *PREQUEST_LIST;
 
 //
@@ -321,15 +339,29 @@ typedef struct _REQUEST_LIST
 //   - Keep every field naturally aligned with explicit padding, so x86 and x64 layouts match.
 //   - Bump STOR_TELEMETRY_VERSION on any change.
 //
+// Version 3 appends the phase split of the end-to-end latency to QUEUE_TELEMETRY: submit (BuildIo
+// to virtqueue kick), device (kick to the used-ring entry becoming visible in ProcessQueue) and
+// complete (used-ring entry to CompleteRequest). A reader that only knows version 1 can still read
+// the first 608 bytes of a version-3 queue record.
+//
 // Timestamps are KeQueryInterruptTime (100 ns units, 0 meaning never/none) because a debugger can
 // read the same clock from KUSER_SHARED_DATA in a dump, so ages can be computed after the fact.
 // Latencies use the Storport performance counter.
 //
 #define STOR_TELEMETRY_MAGIC              0x53505331 // 'SPS1'
-#define STOR_TELEMETRY_VERSION            1
+#define STOR_TELEMETRY_VERSION            3
 #define STOR_TELEMETRY_HISTOGRAM_BUCKETS  40
 #define STOR_TELEMETRY_STATUS_SLOTS       16
 #define STOR_TELEMETRY_STATUS_OTHER       0xFF // catch-all last status slot, never a masked SRB status
+
+// Indexes into QUEUE_TELEMETRY.PhaseLatency, one histogram per phase of a request that reached the
+// virtqueue. The three values are sampled on different clock reads, so they need not add up exactly
+// to QUEUE_TELEMETRY.Latency (the end-to-end latency).
+#define STOR_TELEMETRY_PHASE_COUNT         3
+#define STOR_TELEMETRY_PHASE_SUBMIT        0
+#define STOR_TELEMETRY_PHASE_DEVICE        1
+#define STOR_TELEMETRY_PHASE_COMPLETE      2
+#define STOR_TELEMETRY_PHASE_INVALID       (~(ULONG64)0)
 
 // SRB_TARGET_ID is a UCHAR, so 256 entries cover every value an SRB can carry without a range
 // check being load-bearing (ConfigInfo->MaximumNumberOfTargets is capped at 255, i.e. IDs 0..254
@@ -396,6 +428,16 @@ typedef struct _QUEUE_TELEMETRY
     ULONG64 Slow30sCount;
     ULONG InFlightCount; // requests on the virtqueue (InFlightHighWaterMark is the peak)
     ULONG Reserved2;     // explicit padding, keeps sizeof(QUEUE_TELEMETRY) a multiple of 8
+
+    // Version 3. One sample per device completion that reached the virtqueue, indexed by
+    // STOR_TELEMETRY_PHASE_*. PhaseLatency[PHASE_SUBMIT].Count normally matches Latency.Count; a
+    // request straddling a run-time enable/disable, or a failed performance-counter read, adds to
+    // Latency.Count without a complete set of phase stamps.
+    LATENCY_STATS PhaseLatency[STOR_TELEMETRY_PHASE_COUNT];
+    ULONG64 KickCount;        // doorbell rung for this queue (virtqueue_notify called)
+    ULONG64 KickSkippedCount; // virtqueue_kick_prepare() said no notify was needed
+    ULONG64 WakeupCount;      // ProcessQueue() calls (ISR fallback or DPC)
+    ULONG64 EmptyWakeupCount; // ProcessQueue() calls that popped no used-ring entry
 } QUEUE_TELEMETRY, *PQUEUE_TELEMETRY;
 
 //
@@ -530,10 +572,15 @@ C_ASSERT(FIELD_OFFSET(STOR_TELEMETRY, StatusCodes) == 144);
 C_ASSERT(FIELD_OFFSET(STOR_TELEMETRY, Queues) == 160);
 C_ASSERT(FIELD_OFFSET(STOR_TELEMETRY, Queues) ==
          FIELD_OFFSET(STOR_TELEMETRY, StatusCodes) + STOR_TELEMETRY_STATUS_SLOTS);
-C_ASSERT(sizeof(QUEUE_TELEMETRY) == 608);
+C_ASSERT(sizeof(QUEUE_TELEMETRY) == 1696);
+C_ASSERT(FIELD_OFFSET(QUEUE_TELEMETRY, PhaseLatency) == 608);
+C_ASSERT(FIELD_OFFSET(QUEUE_TELEMETRY, PhaseLatency) % sizeof(ULONG64) == 0);
+C_ASSERT(FIELD_OFFSET(QUEUE_TELEMETRY, KickCount) == 608 + 3 * sizeof(LATENCY_STATS));
+C_ASSERT(FIELD_OFFSET(QUEUE_TELEMETRY, EmptyWakeupCount) ==
+         FIELD_OFFSET(QUEUE_TELEMETRY, KickCount) + 3 * sizeof(ULONG64));
 C_ASSERT(sizeof(QUEUE_TARGET_TELEMETRY) == sizeof(TARGET_TELEMETRY));
 C_ASSERT(FIELD_OFFSET(STOR_TELEMETRY, Queues) % sizeof(ULONG64) == 0);
-C_ASSERT(STOR_TELEMETRY_QUEUE_TARGETS_OFFSET(1) == FIELD_OFFSET(STOR_TELEMETRY, Queues) + 608);
+C_ASSERT(STOR_TELEMETRY_QUEUE_TARGETS_OFFSET(1) == FIELD_OFFSET(STOR_TELEMETRY, Queues) + 1696);
 C_ASSERT(STOR_TELEMETRY_QUEUE_TARGETS_OFFSET(1) % sizeof(ULONG64) == 0);
 C_ASSERT(STOR_TELEMETRY_TARGETS_OFFSET(1, 1) == STOR_TELEMETRY_QUEUE_TARGETS_OFFSET(1) + 184);
 C_ASSERT(STOR_TELEMETRY_TARGETS_OFFSET(1, 1) % sizeof(ULONG64) == 0);
@@ -626,6 +673,61 @@ StorPerfUpdateMax(IN OUT PULONG64 Target, IN ULONG64 Value)
         current = prior;
     }
     return FALSE;
+}
+
+// Records one latency sample in a histogram. Completions can be processed on another CPU while
+// the submitting CPU is still in SendSRB(), so every field is updated atomically.
+FORCEINLINE VOID
+StorPerfRecordLatency(IN OUT PLATENCY_STATS Stats, IN ULONG64 ElapsedUs)
+{
+    ULONG bucket = StorPerfLatencyBucket(ElapsedUs);
+    InterlockedIncrement64((PLONG64)&Stats->Buckets[bucket]);
+    InterlockedIncrement64((PLONG64)&Stats->Count);
+    InterlockedExchangeAdd64((PLONG64)&Stats->SumUs, (LONG64)ElapsedUs);
+    StorPerfUpdateMin(&Stats->MinUs, ElapsedUs);
+    StorPerfUpdateMax(&Stats->MaxUs, ElapsedUs);
+}
+
+// Takes a completion slot for a request. Call under the queue's VioScsiVQLock.
+// Returns REQUEST_SLOT_INVALID when the table is absent or full; the caller
+// then uses the legacy list scan or reports queue full.
+FORCEINLINE ULONG
+RequestSlotAcquire(IN OUT PREQUEST_LIST Element, IN OUT PSRB_EXTENSION SrbExt)
+{
+    ULONG slot;
+
+    if (Element->SlotTable == NULL || Element->FreeCount == 0)
+    {
+        return REQUEST_SLOT_INVALID;
+    }
+    slot = Element->FreeStack[--Element->FreeCount];
+    Element->SlotTable[slot] = SrbExt;
+    SrbExt->Slot = slot;
+    return slot;
+}
+
+// Returns a slot taken by RequestSlotAcquire. Safe for a request that used the
+// legacy tag path (Slot == REQUEST_SLOT_INVALID).
+FORCEINLINE VOID
+RequestSlotRelease(IN OUT PREQUEST_LIST Element, IN OUT PSRB_EXTENSION SrbExt)
+{
+    ULONG slot;
+
+    if (Element->SlotTable == NULL || SrbExt->Slot == REQUEST_SLOT_INVALID)
+    {
+        return;
+    }
+    slot = SrbExt->Slot;
+    SrbExt->Slot = REQUEST_SLOT_INVALID;
+    if (slot >= Element->SlotCount || Element->SlotTable[slot] != SrbExt)
+    {
+        return;
+    }
+    Element->SlotTable[slot] = NULL;
+    if (Element->FreeCount < Element->SlotCount)
+    {
+        Element->FreeStack[Element->FreeCount++] = slot;
+    }
 }
 
 // Republishes a queue's in-flight count and oldest submit time from its request list.
@@ -808,6 +910,13 @@ typedef struct _ADAPTER_EXTENSION
     PVirtIOSCSIEventNode events;
 
     ULONG num_queues;
+    ULONG max_queues; // upper bound processing_srbs[] slot tables were sized for
+    volatile LONG queue_rr; // round-robin submit counter when QueueStriping is set
+    ULONG slot_lookup;          // use the tag-to-slot table for completions
+    ULONG queue_striping;       // ignore StorPort's queue hint, spread submits
+    ULONG opt_dpc_current_cpu;  // request STOR_PERF_DPC_REDIRECTION_CURRENT_CPU
+    ULONG opt_complete_startio; // request completion during StartIo
+    ULONG populate_affinity;    // fill MessageTargets with per-queue affinities
     REQUEST_LIST processing_srbs[MAX_CPU];
     ULONG perfFlags;
     PGROUP_AFFINITY pmsg_affinity;
@@ -863,6 +972,20 @@ FORCEINLINE ULONGLONG
 StorPerfInterruptTime(IN PADAPTER_EXTENSION adaptExt)
 {
     return adaptExt->dump_mode ? 0 : KeQueryInterruptTime();
+}
+
+// The StorPort performance counter, used for the latency and phase measurements. Returns FALSE
+// and leaves Counter untouched when the query fails, so the caller treats the stamp as absent.
+FORCEINLINE BOOLEAN
+StorPerfQueryCounter(IN PVOID DeviceExtension, OUT PULONG64 Counter)
+{
+    LARGE_INTEGER value = {0};
+    if (StorPortQueryPerformanceCounter(DeviceExtension, NULL, &value) != STOR_STATUS_SUCCESS)
+    {
+        return FALSE;
+    }
+    *Counter = (ULONG64)value.QuadPart;
+    return TRUE;
 }
 
 //
