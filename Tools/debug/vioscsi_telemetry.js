@@ -78,10 +78,11 @@ var DIRECTORY_SYMBOL = "VioScsiTelemetryDirectory";
 var TELEMETRY_POINTER_TYPE = "_STOR_TELEMETRY *";
 var STOR_TELEMETRY_MAGIC = 0x53505331;
 // Accepted telemetry versions. Version 1 has the original 608-byte queue record; version 3
-// appends the submit/device/complete phase histograms and the kick/wakeup counters. Version 2 was
-// an intermediate experimental layout and is rejected rather than misread.
+// appends the submit/device/complete phase histograms and the kick/wakeup counters; version 4
+// adds the deferred-kick and completion-poll counters. Version 2 was an intermediate experimental
+// layout and is rejected rather than misread.
 var STOR_TELEMETRY_MIN_VERSION = 1;
-var STOR_TELEMETRY_MAX_VERSION = 3;
+var STOR_TELEMETRY_MAX_VERSION = 4;
 var STOR_TELEMETRY_VERSION_V2 = 2;
 var VIOSCSI_TELEMETRY_DIRECTORY_VERSION = 1;
 var MAX_CPU = 256; // upper bound on QueueCount/QueueCapacity (the driver sizes the table by max_queues)
@@ -100,6 +101,7 @@ var STATUS_CODES_OFFSET = 144; // StatusCodes[StatusSlots] follows the fixed par
 var STOR_TELEMETRY_HEADER_SIZE = 160;
 var STOR_TELEMETRY_QUEUE_SIZE_V1 = 608;
 var STOR_TELEMETRY_QUEUE_SIZE_V3 = 1696;
+var STOR_TELEMETRY_QUEUE_SIZE_V4 = 1720; // V3 plus KickDeferredCount, PollRoundCount, PollEmptyCount
 var STOR_TELEMETRY_TARGET_SIZE = 184;
 // STOR_TELEMETRY_PHASE_COUNT: one phase histogram per request that reached the virtqueue, appended
 // to QUEUE_TELEMETRY by version 3, then the kick and wakeup counters.
@@ -138,7 +140,7 @@ var KUSER_INTERRUPT_TIME_OFFSET = 8;
 var STALL_WARN_US = 5000000;
 // Sanity bounds for header-described sizes in the raw path, so a corrupt header can't make
 // the script read megabytes per queue. The driver's own values are HeaderSize 160, QueueSize 608
-// (version 1) or 1696 (version 3),
+// (version 1), 1696 (version 3) or 1720 (version 4),
 // TargetSize == QueueTargetSize 184, QueueTargetsOffset = HeaderSize + QueueCapacity * QueueSize,
 // and TargetsOffset = QueueTargetsOffset + QueueCapacity * QueueTargetCount * QueueTargetSize.
 var RAW_MAX_ARRAY_SLOTS = 256;
@@ -469,6 +471,9 @@ function summarize(source, header, queues, targets, typed) {
     total.KickSkippedCount = 0;
     total.WakeupCount = 0;
     total.EmptyWakeupCount = 0;
+    total.KickDeferredCount = 0;
+    total.PollRoundCount = 0;
+    total.PollEmptyCount = 0;
     for (i = 0; i < STOR_TELEMETRY_PHASE_COUNT; i++) {
         prefix = PHASE_PREFIXES[i];
         total[prefix + "Buckets"] = [];
@@ -488,6 +493,9 @@ function summarize(source, header, queues, targets, typed) {
         total.KickSkippedCount += q.KickSkippedCount;
         total.WakeupCount += q.WakeupCount;
         total.EmptyWakeupCount += q.EmptyWakeupCount;
+        total.KickDeferredCount += q.KickDeferredCount;
+        total.PollRoundCount += q.PollRoundCount;
+        total.PollEmptyCount += q.PollEmptyCount;
         q.OldestInFlightAgeUs = ageUs(now, q.OldestInFlightTime);
         q.LastCompletionAgeUs = ageUs(now, q.LastCompletionTime);
         q.MaxLatencyAgeUs = ageUs(now, q.MaxLatencyTime);
@@ -660,7 +668,9 @@ function readRawHeader(address, source, strict) {
     // Each accepted version has exactly one QUEUE_TELEMETRY layout. A different size means this
     // block cannot be parsed with the offsets below, even if its version says otherwise.
     expectedQueueSize = STOR_TELEMETRY_QUEUE_SIZE_V1;
-    if (version >= 3) {
+    if (version >= 4) {
+        expectedQueueSize = STOR_TELEMETRY_QUEUE_SIZE_V4;
+    } else if (version >= 3) {
         expectedQueueSize = STOR_TELEMETRY_QUEUE_SIZE_V3;
     }
     if (headerSize !== STOR_TELEMETRY_HEADER_SIZE || queueSize !== expectedQueueSize ||
@@ -705,7 +715,8 @@ function readRawHeader(address, source, strict) {
     phaseCountersSlot = 0;
     if (version >= 3) {
         phaseSlotCount = (32 + 8 * latencyBuckets) / 8;
-        phaseCountersSlot = queueSize / 8 - 4;
+        // The counters fill the end of the record: four in version 3, seven in version 4.
+        phaseCountersSlot = queueSize / 8 - ((version >= 4) ? 7 : 4);
         phaseStartSlot = phaseCountersSlot - STOR_TELEMETRY_PHASE_COUNT * phaseSlotCount;
         if (phaseStartSlot !== queueSlots) {
             throw implausible("version 3 phase records start at slot " + phaseStartSlot + ", expected " + queueSlots);
@@ -815,7 +826,10 @@ function readRawQueue(address, index, header) {
         KickCount: 0,
         KickSkippedCount: 0,
         WakeupCount: 0,
-        EmptyWakeupCount: 0
+        EmptyWakeupCount: 0,
+        KickDeferredCount: 0,
+        PollRoundCount: 0,
+        PollEmptyCount: 0
     };
 
     // Version 3: the phase histograms start after the version-1 record, and the four counters
@@ -826,6 +840,11 @@ function readRawQueue(address, index, header) {
         row.KickSkippedCount = num(v[phaseCounters + 1]);
         row.WakeupCount = num(v[phaseCounters + 2]);
         row.EmptyWakeupCount = num(v[phaseCounters + 3]);
+        if (header.Version >= 4) {
+            row.KickDeferredCount = num(v[phaseCounters + 4]);
+            row.PollRoundCount = num(v[phaseCounters + 5]);
+            row.PollEmptyCount = num(v[phaseCounters + 6]);
+        }
         for (p = 0; p < STOR_TELEMETRY_PHASE_COUNT; p++) {
             phaseStart = header.PhaseStartSlot + p * header.PhaseSlotCount;
             prefix = PHASE_PREFIXES[p];
@@ -1645,6 +1664,12 @@ function printAdapters(adapters, all, emptyMessage) {
             log("latency split: submit->kick " + fmtUs(a.Total.SubmitToKickAvgUs) +
                 ", device " + fmtUs(a.Total.KickToUsedAvgUs) +
                 ", complete " + fmtUs(a.Total.UsedToCompleteAvgUs) + " (averages)");
+        }
+        if (a.Version >= 3 && (a.Total.KickCount || a.Total.WakeupCount)) {
+            log("doorbell: kicks " + a.Total.KickCount + ", skipped " + a.Total.KickSkippedCount +
+                ", deferred " + a.Total.KickDeferredCount + "; wakeups " + a.Total.WakeupCount +
+                " (empty " + a.Total.EmptyWakeupCount + "); poll rounds " + a.Total.PollRoundCount +
+                ", poll empty " + a.Total.PollEmptyCount);
         }
         for (j = 0; j < a.Queues.length; j++) {
             queue = a.Queues[j];

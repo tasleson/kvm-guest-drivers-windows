@@ -344,12 +344,15 @@ typedef struct _REQUEST_LIST
 // complete (used-ring entry to CompleteRequest). A reader that only knows version 1 can still read
 // the first 608 bytes of a version-3 queue record.
 //
+// Version 4 appends the deferred-doorbell and completion-poll counters to QUEUE_TELEMETRY. Version 3
+// is the same record without them.
+//
 // Timestamps are KeQueryInterruptTime (100 ns units, 0 meaning never/none) because a debugger can
 // read the same clock from KUSER_SHARED_DATA in a dump, so ages can be computed after the fact.
 // Latencies use the Storport performance counter.
 //
 #define STOR_TELEMETRY_MAGIC              0x53505331 // 'SPS1'
-#define STOR_TELEMETRY_VERSION            3
+#define STOR_TELEMETRY_VERSION            4
 #define STOR_TELEMETRY_HISTOGRAM_BUCKETS  40
 #define STOR_TELEMETRY_STATUS_SLOTS       16
 #define STOR_TELEMETRY_STATUS_OTHER       0xFF // catch-all last status slot, never a masked SRB status
@@ -438,6 +441,11 @@ typedef struct _QUEUE_TELEMETRY
     ULONG64 KickSkippedCount; // virtqueue_kick_prepare() said no notify was needed
     ULONG64 WakeupCount;      // ProcessQueue() calls (ISR fallback or DPC)
     ULONG64 EmptyWakeupCount; // ProcessQueue() calls that popped no used-ring entry
+
+    // Version 4. Only move with the KickBatch and CompletionPollUs registry experiments.
+    ULONG64 KickDeferredCount; // submissions whose doorbell was left for a later request or completion
+    ULONG64 PollRoundCount;    // completion polls that found a used-ring entry and drained again
+    ULONG64 PollEmptyCount;    // completion polls that ran out of budget without finding one
 } QUEUE_TELEMETRY, *PQUEUE_TELEMETRY;
 
 //
@@ -572,15 +580,19 @@ C_ASSERT(FIELD_OFFSET(STOR_TELEMETRY, StatusCodes) == 144);
 C_ASSERT(FIELD_OFFSET(STOR_TELEMETRY, Queues) == 160);
 C_ASSERT(FIELD_OFFSET(STOR_TELEMETRY, Queues) ==
          FIELD_OFFSET(STOR_TELEMETRY, StatusCodes) + STOR_TELEMETRY_STATUS_SLOTS);
-C_ASSERT(sizeof(QUEUE_TELEMETRY) == 1696);
+C_ASSERT(sizeof(QUEUE_TELEMETRY) == 1720);
 C_ASSERT(FIELD_OFFSET(QUEUE_TELEMETRY, PhaseLatency) == 608);
 C_ASSERT(FIELD_OFFSET(QUEUE_TELEMETRY, PhaseLatency) % sizeof(ULONG64) == 0);
 C_ASSERT(FIELD_OFFSET(QUEUE_TELEMETRY, KickCount) == 608 + 3 * sizeof(LATENCY_STATS));
 C_ASSERT(FIELD_OFFSET(QUEUE_TELEMETRY, EmptyWakeupCount) ==
          FIELD_OFFSET(QUEUE_TELEMETRY, KickCount) + 3 * sizeof(ULONG64));
+C_ASSERT(FIELD_OFFSET(QUEUE_TELEMETRY, KickDeferredCount) ==
+         FIELD_OFFSET(QUEUE_TELEMETRY, EmptyWakeupCount) + sizeof(ULONG64));
+C_ASSERT(FIELD_OFFSET(QUEUE_TELEMETRY, PollEmptyCount) ==
+         FIELD_OFFSET(QUEUE_TELEMETRY, KickDeferredCount) + 2 * sizeof(ULONG64));
 C_ASSERT(sizeof(QUEUE_TARGET_TELEMETRY) == sizeof(TARGET_TELEMETRY));
 C_ASSERT(FIELD_OFFSET(STOR_TELEMETRY, Queues) % sizeof(ULONG64) == 0);
-C_ASSERT(STOR_TELEMETRY_QUEUE_TARGETS_OFFSET(1) == FIELD_OFFSET(STOR_TELEMETRY, Queues) + 1696);
+C_ASSERT(STOR_TELEMETRY_QUEUE_TARGETS_OFFSET(1) == FIELD_OFFSET(STOR_TELEMETRY, Queues) + 1720);
 C_ASSERT(STOR_TELEMETRY_QUEUE_TARGETS_OFFSET(1) % sizeof(ULONG64) == 0);
 C_ASSERT(STOR_TELEMETRY_TARGETS_OFFSET(1, 1) == STOR_TELEMETRY_QUEUE_TARGETS_OFFSET(1) + 184);
 C_ASSERT(STOR_TELEMETRY_TARGETS_OFFSET(1, 1) % sizeof(ULONG64) == 0);

@@ -516,6 +516,9 @@ def phase_averages(delta: dict) -> dict:
         "kicks_skipped": base.sum_queues(delta, "kicksskipped"),
         "wakeups": base.sum_queues(delta, "wakeups"),
         "empty_wakeups": base.sum_queues(delta, "emptywakeups"),
+        "kicks_deferred": base.sum_queues(delta, "kicksdeferred"),
+        "poll_rounds": base.sum_queues(delta, "pollrounds"),
+        "poll_empty": base.sum_queues(delta, "pollempty"),
     }
 
 
@@ -619,6 +622,9 @@ def aggregate(records: list[dict]) -> dict:
         "kicks_skipped": median("phase", "kicks_skipped"),
         "wakeups": median("phase", "wakeups"),
         "empty_wakeups": median("phase", "empty_wakeups"),
+        "kicks_deferred": median("phase", "kicks_deferred"),
+        "poll_rounds": median("phase", "poll_rounds"),
+        "poll_empty": median("phase", "poll_empty"),
     })
     return row
 

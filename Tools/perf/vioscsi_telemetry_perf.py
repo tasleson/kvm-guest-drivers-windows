@@ -210,6 +210,10 @@ foreach ($t in $adapters) {
             kicksskipped = [uint64]$q.KickSkippedCount
             wakeups = [uint64]$q.WakeupCount
             emptywakeups = [uint64]$q.EmptyWakeupCount
+            # Telemetry v4; zero on a v1 or v3 driver.
+            kicksdeferred = [uint64]$q.KickDeferredCount
+            pollrounds = [uint64]$q.PollRoundCount
+            pollempty = [uint64]$q.PollEmptyCount
         }
     }
     $targets = @()
@@ -896,6 +900,8 @@ COUNTER_FIELDS = (
     "device_sumus", "device_count",
     "complete_sumus", "complete_count",
     "kicks", "kicksskipped", "wakeups", "emptywakeups",
+    # Telemetry v4: KickBatch and CompletionPollUs experiment counters.
+    "kicksdeferred", "pollrounds", "pollempty",
 )
 # Per-target entries have no phase or kick counters, so do not inherit the
 # queue-only fields above: every target delta would carry 12 always-zero

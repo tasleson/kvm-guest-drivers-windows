@@ -22,7 +22,7 @@
     request outstanding 5 seconds or more). Counters are cumulative since the adapter was
     started; take two snapshots to compute rates.
 
-    Requires Administrator rights and a vioscsi driver with telemetry version 1 or 3. A blob saved
+    Requires Administrator rights and a vioscsi driver with telemetry version 1, 3 or 4. A blob saved
     with -SaveRaw can be parsed later, on any machine, with -InputFile.
 
 .PARAMETER InstanceName
@@ -128,10 +128,11 @@ $ErrorActionPreference = 'Stop'
 # Mirrors vioscsi/vioscsi.h and vioscsi/vioscsidt.h; keep in sync.
 $STOR_TELEMETRY_MAGIC           = [uint32]0x53505331
 # Accepted telemetry versions. Version 1 has the original 608-byte queue record; version 3 appends
-# the submit/device/complete phase histograms and the kick/wakeup counters. Version 2 was an
-# intermediate experimental layout and is rejected rather than misread.
+# the submit/device/complete phase histograms and the kick/wakeup counters; version 4 adds the
+# deferred-kick and completion-poll counters. Version 2 was an intermediate experimental layout
+# and is rejected rather than misread.
 $STOR_TELEMETRY_MIN_VERSION     = 1
-$STOR_TELEMETRY_MAX_VERSION     = 3
+$STOR_TELEMETRY_MAX_VERSION     = 4
 $STOR_TELEMETRY_VERSION_V2      = 2
 # STOR_TELEMETRY header: Magic, Version, HeaderSize, QueueSize, QueueCount, TargetSize,
 # TargetCount, TargetsOffset, LatencyBuckets, StatusSlots, QueueCapacity, Reserved,
@@ -150,6 +151,8 @@ $QUEUE_TAIL_SIZE                = 56
 $STOR_TELEMETRY_HEADER_SIZE     = 160
 $STOR_TELEMETRY_QUEUE_SIZE_V1   = 608
 $STOR_TELEMETRY_QUEUE_SIZE_V3   = 1696
+# Version 4 appends KickDeferredCount, PollRoundCount and PollEmptyCount.
+$STOR_TELEMETRY_QUEUE_SIZE_V4   = 1720
 # STOR_TELEMETRY_PHASE_COUNT / _SUBMIT / _DEVICE / _COMPLETE: one phase histogram per request
 # that reached the virtqueue, appended to QUEUE_TELEMETRY by version 3.
 $STOR_TELEMETRY_PHASE_COUNT     = 3
@@ -167,7 +170,7 @@ $HNS_PER_US                     = 10
 $STALL_WARN_US                  = 5000000
 # VIOSCSI_TELEMETRY_MAX_CHUNK: the largest chunk the WMI GetChunk method returns.
 $CHUNK_SIZE                     = 4096
-# Upper bound for a full read: header (160 bytes) + QueueCapacity queue slots (608 or 1696 bytes
+# Upper bound for a full read: header (160 bytes) + QueueCapacity queue slots (608, 1696 or 1720 bytes
 # each) + QueueCapacity * QueueTargetCount per-queue target shards (184 bytes each; the driver
 # budgets those at 64 KiB, with at least one row per queue) + 256 targets (184 bytes each). A few
 # hundred KB is typical; 4 MB leaves headroom for a very large QueueCapacity while still rejecting
@@ -464,7 +467,9 @@ function Assert-TelemetryHeader {
     # Each accepted version has exactly one QUEUE_TELEMETRY layout. A different size means this
     # blob cannot be parsed with the offsets below, even if its version says otherwise.
     $expectedQueueSize = $STOR_TELEMETRY_QUEUE_SIZE_V1
-    if ($Header['Version'] -ge 3) {
+    if ($Header['Version'] -ge 4) {
+        $expectedQueueSize = $STOR_TELEMETRY_QUEUE_SIZE_V4
+    } elseif ($Header['Version'] -ge 3) {
         $expectedQueueSize = $STOR_TELEMETRY_QUEUE_SIZE_V3
     }
     if ($Header['HeaderSize'] -ne $STOR_TELEMETRY_HEADER_SIZE -or
@@ -522,7 +527,12 @@ function Assert-TelemetryHeader {
     $Header['OffPhases'] = $null
     if ($Header['Version'] -ge 3) {
         $phaseSize = 32 + 8 * $Header['LatencyBuckets']
-        $offPhaseCounters = $Header['QueueSize'] - 32
+        # The counters fill the end of the record: four ULONG64s in version 3, seven in version 4.
+        $counterBytes = 32
+        if ($Header['Version'] -ge 4) {
+            $counterBytes = 56
+        }
+        $offPhaseCounters = $Header['QueueSize'] - $counterBytes
         $offPhases = $offPhaseCounters - $STOR_TELEMETRY_PHASE_COUNT * $phaseSize
         if ($offPhases -ne $minQueue) {
             throw ("$($Header['Source']): inconsistent version 3 queue layout: phase records at " +
@@ -620,6 +630,9 @@ function Read-QueueRecord {
     $kickSkippedCount = [uint64]0
     $wakeupCount = [uint64]0
     $emptyWakeupCount = [uint64]0
+    $kickDeferredCount = [uint64]0
+    $pollRoundCount = [uint64]0
+    $pollEmptyCount = [uint64]0
     if ($Header.Version -ge 3) {
         $phaseRecords = @()
         for ($p = 0; $p -lt $STOR_TELEMETRY_PHASE_COUNT; $p++) {
@@ -637,6 +650,11 @@ function Read-QueueRecord {
         $kickSkippedCount = Read-UInt64 -Data $Data -Offset ($counterBase + 8)
         $wakeupCount = Read-UInt64 -Data $Data -Offset ($counterBase + 16)
         $emptyWakeupCount = Read-UInt64 -Data $Data -Offset ($counterBase + 24)
+        if ($Header.Version -ge 4) {
+            $kickDeferredCount = Read-UInt64 -Data $Data -Offset ($counterBase + 32)
+            $pollRoundCount = Read-UInt64 -Data $Data -Offset ($counterBase + 40)
+            $pollEmptyCount = Read-UInt64 -Data $Data -Offset ($counterBase + 48)
+        }
     }
 
     return [PSCustomObject]@{
@@ -668,6 +686,9 @@ function Read-QueueRecord {
         KickSkippedCount   = $kickSkippedCount
         WakeupCount        = $wakeupCount
         EmptyWakeupCount   = $emptyWakeupCount
+        KickDeferredCount  = $kickDeferredCount
+        PollRoundCount     = $pollRoundCount
+        PollEmptyCount     = $pollEmptyCount
     }
 }
 
@@ -744,6 +765,9 @@ function New-QueueObject {
         KickSkippedCount    = $Record.KickSkippedCount
         WakeupCount         = $Record.WakeupCount
         EmptyWakeupCount    = $Record.EmptyWakeupCount
+        KickDeferredCount   = $Record.KickDeferredCount
+        PollRoundCount      = $Record.PollRoundCount
+        PollEmptyCount      = $Record.PollEmptyCount
     }
     foreach ($name in $phaseValues.Keys) {
         $queue[$name] = $phaseValues[$name]
@@ -956,6 +980,9 @@ function New-QueueTotals {
         KickSkippedCount    = [uint64]0
         WakeupCount         = [uint64]0
         EmptyWakeupCount    = [uint64]0
+        KickDeferredCount   = [uint64]0
+        PollRoundCount      = [uint64]0
+        PollEmptyCount      = [uint64]0
     }
     for ($p = 0; $p -lt $STOR_TELEMETRY_PHASE_COUNT; $p++) {
         $prefix = $PhasePropertyPrefixes[$p]
@@ -995,6 +1022,9 @@ function Add-QueueToTotals {
     $Totals.KickSkippedCount = $Totals.KickSkippedCount + $Queue.KickSkippedCount
     $Totals.WakeupCount = $Totals.WakeupCount + $Queue.WakeupCount
     $Totals.EmptyWakeupCount = $Totals.EmptyWakeupCount + $Queue.EmptyWakeupCount
+    $Totals.KickDeferredCount = $Totals.KickDeferredCount + $Queue.KickDeferredCount
+    $Totals.PollRoundCount = $Totals.PollRoundCount + $Queue.PollRoundCount
+    $Totals.PollEmptyCount = $Totals.PollEmptyCount + $Queue.PollEmptyCount
 
     # Phase counts and sums add up; a version-1 queue has no phase buckets to sum.
     for ($p = 0; $p -lt $STOR_TELEMETRY_PHASE_COUNT; $p++) {
@@ -1113,6 +1143,9 @@ function Get-QueueTotals {
         KickSkippedCount    = $totals.KickSkippedCount
         WakeupCount         = $totals.WakeupCount
         EmptyWakeupCount    = $totals.EmptyWakeupCount
+        KickDeferredCount   = $totals.KickDeferredCount
+        PollRoundCount      = $totals.PollRoundCount
+        PollEmptyCount      = $totals.PollEmptyCount
     }
     foreach ($name in $totalPhaseValues.Keys) {
         $total[$name] = $totalPhaseValues[$name]
@@ -1347,6 +1380,7 @@ function Write-TelemetrySummary {
     Write-AdapterInfo $T
     Write-QueueTables -Queues $T.Queues -Total $T.Total
     Write-PhaseLatencyLine -T $T
+    Write-DoorbellLine -T $T
     Write-TargetTables -Targets $T.Targets
     Write-StatusLine -Status $T.Status
 }
@@ -1361,6 +1395,18 @@ function Write-PhaseLatencyLine {
     Write-Host ("latency split: submit->kick {0}, device {1}, complete {2} (averages)" -f
                 (Format-Us $T.Total.SubmitToKickAvgUs), (Format-Us $T.Total.KickToUsedAvgUs),
                 (Format-Us $T.Total.UsedToCompleteAvgUs))
+}
+
+function Write-DoorbellLine {
+    param($T)
+    # One line with the doorbell and wakeup counters, left out until a kick or wakeup was counted
+    # (version 1 has none).
+    if ($T.Version -lt 3 -or -not ($T.Total.KickCount -or $T.Total.WakeupCount)) {
+        return
+    }
+    Write-Host ("doorbell: kicks {0}, skipped {1}, deferred {2}; wakeups {3} (empty {4}); poll rounds {5}, poll empty {6}" -f
+                $T.Total.KickCount, $T.Total.KickSkippedCount, $T.Total.KickDeferredCount, $T.Total.WakeupCount,
+                $T.Total.EmptyWakeupCount, $T.Total.PollRoundCount, $T.Total.PollEmptyCount)
 }
 
 function Write-AdapterInfo {

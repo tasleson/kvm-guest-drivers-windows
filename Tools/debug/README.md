@@ -335,8 +335,11 @@ the end-to-end latency. The summary prints one average line for them when the dr
 version 1 blobs still parse, with the phase fields null or zero. Version 3 also appends four
 per-queue counters: `KickCount` (doorbell rung), `KickSkippedCount` (`virtqueue_kick_prepare()`
 said no notify was needed), `WakeupCount` (`ProcessQueue()` calls) and `EmptyWakeupCount`
-(`ProcessQueue()` calls that popped no used-ring entry). These are visible on the `-PassThru` queue and
-`Total` objects.
+(`ProcessQueue()` calls that popped no used-ring entry). Version 4 adds three more per-queue counters:
+`KickDeferredCount` (submissions whose doorbell was left for a later request or completion by the
+`KickBatch` registry experiment), `PollRoundCount` (completion polls that found work, from
+`CompletionPollUs`) and `PollEmptyCount` (polls that ran out of budget empty). The tools accept
+versions 1, 3 and 4. These are visible on the `-PassThru` queue and `Total` objects.
 
 ## Usage
 
