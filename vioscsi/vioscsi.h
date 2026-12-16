@@ -68,6 +68,18 @@ typedef struct VirtIOBufferDescriptor VIO_SG, *PVIO_SG;
 #define REGISTRY_DPC_CURRENT_CPU             "DpcRedirectionCurrentCpu"
 #define REGISTRY_COMPLETE_DURING_STARTIO     "CompletionDuringStartIo"
 #define REGISTRY_POPULATE_AFFINITY           "PopulateMessageAffinity"
+#define REGISTRY_KICK_BATCH                  "KickBatch"
+
+// KickBatch (default 0, off; 0 and 1 kick on every submission): up to KickBatch submissions on a
+// request queue may share one doorbell. The value is clamped to the queue depth and
+// VIOSCSI_KICK_BATCH_MAX, and forced off in crash dump mode.
+//
+// A deferred kick is safe because a later event always flushes it. REQUEST_LIST.kick_pending counts
+// the buffers added since the last virtqueue_kick_prepare on that queue. Under the queue lock it is
+// nonzero only while some already-doorbelled request is still outstanding (SendSRB flushes
+// immediately otherwise), and that request's completion runs ProcessQueue, which flushes whatever is
+// pending. Reset and unit removal can drop the doorbelled requests, so they flush too.
+#define VIOSCSI_KICK_BATCH_MAX               64
 
 /* Feature Bits */
 #define VIRTIO_SCSI_F_INOUT                  0
@@ -295,6 +307,7 @@ typedef struct _REQUEST_LIST
     LIST_ENTRY srb_list;
     ULONG srb_cnt;
     ULONG_PTR next_id; // legacy monotonic tag, used when the slot lookup is disabled
+    ULONG kick_pending; // buffers added since the last kick_prepare, see REGISTRY_KICK_BATCH
     // O(1) completion lookup: the virtio tag is Slot + 1. SlotTable[slot] is
     // the request in flight in that slot; FreeStack holds the free slots.
     // Both are carved once from the adapter pool and are NULL in dump mode or
@@ -929,6 +942,7 @@ typedef struct _ADAPTER_EXTENSION
     ULONG opt_dpc_current_cpu;  // request STOR_PERF_DPC_REDIRECTION_CURRENT_CPU
     ULONG opt_complete_startio; // request completion during StartIo
     ULONG populate_affinity;    // fill MessageTargets with per-queue affinities
+    ULONG kick_batch;           // KickBatch after clamping, 0 or 1 = kick on every submission
     REQUEST_LIST processing_srbs[MAX_CPU];
     ULONG perfFlags;
     PGROUP_AFFINITY pmsg_affinity;
@@ -998,6 +1012,64 @@ StorPerfQueryCounter(IN PVOID DeviceExtension, OUT PULONG64 Counter)
     }
     *Counter = (ULONG64)value.QuadPart;
     return TRUE;
+}
+
+// Decides whether the buffers added to a request queue since the last call need a doorbell, and
+// clears the deferred count either way. Call under the queue's VioScsiVQLock. Returns TRUE if the
+// caller must ring the doorbell with VioScsiKick() once it has dropped the lock.
+FORCEINLINE BOOLEAN
+VioScsiKickPrepare(IN PADAPTER_EXTENSION adaptExt,
+                   IN OUT PREQUEST_LIST Element,
+                   IN struct virtqueue *vq,
+                   IN ULONG QueueIndex,
+                   IN BOOLEAN TelemetryOn)
+{
+    BOOLEAN notify = virtqueue_kick_prepare(vq) ? TRUE : FALSE;
+
+    Element->kick_pending = 0;
+    if (!notify && TelemetryOn)
+    {
+        PQUEUE_TELEMETRY stats = StorPerfQueue(adaptExt->Telemetry, QueueIndex);
+
+        if (stats != NULL)
+        {
+            InterlockedIncrement64((PLONG64)&stats->KickSkippedCount);
+        }
+    }
+    return notify;
+}
+
+// Flushes a deferred doorbell, if there is one. Same locking and return value as VioScsiKickPrepare.
+FORCEINLINE BOOLEAN
+VioScsiFlushDeferredKick(IN PADAPTER_EXTENSION adaptExt,
+                         IN OUT PREQUEST_LIST Element,
+                         IN struct virtqueue *vq,
+                         IN ULONG QueueIndex,
+                         IN BOOLEAN TelemetryOn)
+{
+    if (Element->kick_pending == 0)
+    {
+        return FALSE;
+    }
+    return VioScsiKickPrepare(adaptExt, Element, vq, QueueIndex, TelemetryOn);
+}
+
+// Rings the doorbell of a request queue and counts it. Every doorbell goes through here, so
+// KickCount is the number of virtqueue_notify() calls. TelemetryOn is the caller's snapshot taken
+// under the queue lock. Completions run on other CPUs, so count atomically.
+FORCEINLINE VOID
+VioScsiKick(IN PADAPTER_EXTENSION adaptExt, IN struct virtqueue *vq, IN ULONG QueueIndex, IN BOOLEAN TelemetryOn)
+{
+    virtqueue_notify(vq);
+    if (TelemetryOn)
+    {
+        PQUEUE_TELEMETRY stats = StorPerfQueue(adaptExt->Telemetry, QueueIndex);
+
+        if (stats != NULL)
+        {
+            InterlockedIncrement64((PLONG64)&stats->KickCount);
+        }
+    }
 }
 
 //

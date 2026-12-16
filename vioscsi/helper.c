@@ -196,21 +196,36 @@ VOID SendSRB(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
     {
         queueStats = StorPerfQueue(adaptExt->Telemetry, vq_req_idx);
 
-        notify = virtqueue_kick_prepare(adaptExt->vq[QueueNumber]);
         element = &adaptExt->processing_srbs[vq_req_idx];
+        if (adaptExt->kick_batch > 1)
+        {
+            // Defer the doorbell unless the batch is full or no earlier doorbelled request is
+            // outstanding to flush it later (see REGISTRY_KICK_BATCH). srb_cnt + 1 is the count
+            // once this request is inserted below.
+            element->kick_pending++;
+            if (element->kick_pending >= adaptExt->kick_batch || element->srb_cnt + 1 <= element->kick_pending)
+            {
+                notify = VioScsiKickPrepare(adaptExt, element, adaptExt->vq[QueueNumber], vq_req_idx, telemetryActive);
+            }
+            else if (telemetryActive && queueStats != NULL)
+            {
+                queueStats->KickDeferredCount++;
+            }
+        }
+        else
+        {
+            notify = VioScsiKickPrepare(adaptExt, element, adaptExt->vq[QueueNumber], vq_req_idx, telemetryActive);
+        }
         // Stamped even while telemetry is off (it is a cheap shared-page read), so a read still
         // reports the true age of a request queued while collection was disabled.
         srbExt->SubmitTime = StorPerfInterruptTime(adaptExt);
         if (telemetryActive)
         {
             // The phase timestamps use the StorPort performance counter, not interrupt time.
-            // Stamp this even when no notify is needed: the request is already queued and will be
-            // serviced by the next kick, so the device phase then includes that wait.
+            // Stamp this even when no notify is needed or the kick was deferred: the request is
+            // already queued and will be serviced by the next kick, so the device phase then
+            // includes that wait.
             StorPerfQueryCounter(DeviceExtension, &srbExt->KickTime);
-            if (!notify && queueStats != NULL)
-            {
-                InterlockedIncrement64((PLONG64)&queueStats->KickSkippedCount);
-            }
         }
         InsertTailList(&element->srb_list, &srbExt->list_entry);
         element->srb_cnt++;
@@ -261,12 +276,7 @@ VOID SendSRB(IN PVOID DeviceExtension, IN PSRB_TYPE Srb)
     VioScsiVQUnlock(DeviceExtension, MessageId, &LockHandle, FALSE);
     if (notify)
     {
-        virtqueue_notify(adaptExt->vq[QueueNumber]);
-        if (telemetryActive && queueStats != NULL)
-        {
-            // Completions for this queue can run on another CPU, so count atomically.
-            InterlockedIncrement64((PLONG64)&queueStats->KickCount);
-        }
+        VioScsiKick(adaptExt, adaptExt->vq[QueueNumber], vq_req_idx, telemetryActive);
     }
 
     EXIT_FN_SRB();

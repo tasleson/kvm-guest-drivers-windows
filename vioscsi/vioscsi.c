@@ -530,6 +530,12 @@ VioScsiFindAdapter(IN PVOID DeviceExtension,
     VioScsiReadRegistryParameter(DeviceExtension,
                                  REGISTRY_POPULATE_AFFINITY,
                                  FIELD_OFFSET(ADAPTER_EXTENSION, populate_affinity));
+    // Not in crash dump mode. Clamped once queue_depth is known, below.
+    adaptExt->kick_batch = 0;
+    if (!adaptExt->dump_mode)
+    {
+        VioScsiReadRegistryParameter(DeviceExtension, REGISTRY_KICK_BATCH, FIELD_OFFSET(ADAPTER_EXTENSION, kick_batch));
+    }
 
     RhelDbgPrint(TRACE_LEVEL_INFORMATION, " Queues %d CPUs %d\n", adaptExt->num_queues, num_cpus);
 
@@ -626,6 +632,7 @@ VioScsiFindAdapter(IN PVOID DeviceExtension,
             (ROUND_TO_CACHE_LINES(sizeof(PSRB_EXTENSION) * adaptExt->queue_depth) +
              ROUND_TO_CACHE_LINES(sizeof(ULONG) * adaptExt->queue_depth));
     }
+    adaptExt->kick_batch = min(adaptExt->kick_batch, min(adaptExt->queue_depth, VIOSCSI_KICK_BATCH_MAX));
     ConfigInfo->MaxIOsPerLun = adaptExt->queue_depth * adaptExt->num_queues;
     ConfigInfo->InitialLunQueueDepth = ConfigInfo->MaxIOsPerLun;
     ConfigInfo->MaxNumberOfIO = ConfigInfo->MaxIOsPerLun;
@@ -931,6 +938,7 @@ VioScsiHwInitialize(IN PVOID DeviceExtension)
         element = &adaptExt->processing_srbs[index];
         InitializeListHead(&element->srb_list);
         element->srb_cnt = 0;
+        element->kick_pending = 0;
     }
 
     if (!adaptExt->dump_mode)
@@ -1606,6 +1614,8 @@ VioScsiUnitControl(IN PVOID DeviceExtension, IN SCSI_UNIT_CONTROL_TYPE ControlTy
             for (index = 0; index < adaptExt->num_queues; index++)
             {
                 PREQUEST_LIST element = &adaptExt->processing_srbs[index];
+                BOOLEAN kickNeeded;
+
                 QueuNum = index + VIRTIO_SCSI_REQUEST_QUEUE_0;
                 MsgId = QUEUE_TO_MESSAGE(QueuNum);
                 VioScsiVQLock(DeviceExtension, MsgId, &LockHandle, FALSE);
@@ -1645,7 +1655,14 @@ VioScsiUnitControl(IN PVOID DeviceExtension, IN SCSI_UNIT_CONTROL_TYPE ControlTy
                         entry = next;
                     }
                 }
+                // The removed requests may have been the only doorbelled ones, so nothing else
+                // would flush a deferred kick for the rest.
+                kickNeeded = VioScsiFlushDeferredKick(adaptExt, element, adaptExt->vq[QueuNum], index, telemetryActive);
                 VioScsiVQUnlock(DeviceExtension, MsgId, &LockHandle, FALSE);
+                if (kickNeeded)
+                {
+                    VioScsiKick(adaptExt, adaptExt->vq[QueuNum], index, telemetryActive);
+                }
             }
             Status = ScsiUnitControlSuccess;
             break;
@@ -1863,6 +1880,7 @@ VOID ProcessQueue(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOOLEAN isr)
     PQUEUE_TELEMETRY queueStats = NULL;
     ULONGLONG usedTime = 0;
     ULONG poppedCount = 0;
+    BOOLEAN kickNeeded;
 
     ENTER_FN();
 
@@ -1972,7 +1990,14 @@ VOID ProcessQueue(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOOLEAN isr)
         InterlockedIncrement64((PLONG64)&queueStats->EmptyWakeupCount);
     }
 
+    // A completion of a doorbelled request is what flushes a deferred kick (see REGISTRY_KICK_BATCH).
+    kickNeeded = VioScsiFlushDeferredKick(adaptExt, element, vq, index - VIRTIO_SCSI_REQUEST_QUEUE_0, telemetryActive);
+
     VioScsiVQUnlock(DeviceExtension, MessageID, &queueLock, isr);
+    if (kickNeeded)
+    {
+        VioScsiKick(adaptExt, vq, index - VIRTIO_SCSI_REQUEST_QUEUE_0, telemetryActive);
+    }
 
     EXIT_FN();
 }
@@ -2007,6 +2032,8 @@ VOID CompletePendingRequestsOnReset(IN PVOID DeviceExtension)
         {
             PREQUEST_LIST element = &adaptExt->processing_srbs[index];
             STOR_LOCK_HANDLE LockHandle = {0};
+            BOOLEAN kickNeeded;
+
             RhelDbgPrint(TRACE_LEVEL_FATAL, " queue %d cnt %d\n", index, element->srb_cnt);
             QueueNum = index + VIRTIO_SCSI_REQUEST_QUEUE_0;
             MsgId = QUEUE_TO_MESSAGE(QueueNum);
@@ -2041,7 +2068,14 @@ VOID CompletePendingRequestsOnReset(IN PVOID DeviceExtension)
             {
                 StorPerfSyncInFlight(StorPerfQueue(adaptExt->Telemetry, index), element);
             }
+            // The device reset is a task management request, the ring itself is not reset, so
+            // buffers added since the last doorbell are still there and must be flushed.
+            kickNeeded = VioScsiFlushDeferredKick(adaptExt, element, adaptExt->vq[QueueNum], index, telemetryActive);
             VioScsiVQUnlock(DeviceExtension, MsgId, &LockHandle, FALSE);
+            if (kickNeeded)
+            {
+                VioScsiKick(adaptExt, adaptExt->vq[QueueNum], index, telemetryActive);
+            }
         }
         StorPortResume(DeviceExtension);
     }
