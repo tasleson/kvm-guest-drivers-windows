@@ -78,8 +78,22 @@ typedef struct VirtIOBufferDescriptor VIO_SG, *PVIO_SG;
 // the buffers added since the last virtqueue_kick_prepare on that queue. Under the queue lock it is
 // nonzero only while some already-doorbelled request is still outstanding (SendSRB flushes
 // immediately otherwise), and that request's completion runs ProcessQueue, which flushes whatever is
-// pending. Reset and unit removal can drop the doorbelled requests, so they flush too.
+// pending. Reset and unit removal can drop the doorbelled requests, so they flush too. While
+// ProcessQueue polls for completions (CompletionPollUs) it flushes before dropping the lock, then
+// takes the lock again and flushes whatever was deferred meanwhile, so it is the later event itself.
 #define VIOSCSI_KICK_BATCH_MAX               64
+#define REGISTRY_COMPLETION_POLL_US          "CompletionPollUs"
+
+// CompletionPollUs (default 0, off): after draining a request queue from a DPC, ProcessQueue
+// busy-waits up to this many microseconds in total, without the queue lock, for further completions
+// so that one DPC reaps more than the one or two entries that raised the interrupt. Values are
+// clamped to VIOSCSI_COMPLETION_POLL_US_MAX and polling is off in crash dump mode and in the ISR
+// fallback. At most VIOSCSI_POLL_MAX_ROUNDS drain rounds per call, and the clock is read every
+// VIOSCSI_POLL_CLOCK_INTERVAL spins.
+#define VIOSCSI_COMPLETION_POLL_US_MAX       200
+#define VIOSCSI_POLL_MAX_ROUNDS              16
+#define VIOSCSI_POLL_CLOCK_INTERVAL          32
+#define VIOSCSI_US_PER_SECOND                1000000ULL
 
 /* Feature Bits */
 #define VIRTIO_SCSI_F_INOUT                  0
@@ -457,7 +471,7 @@ typedef struct _QUEUE_TELEMETRY
 
     // Version 4. Only move with the KickBatch and CompletionPollUs registry experiments.
     ULONG64 KickDeferredCount; // submissions whose doorbell was left for a later request or completion
-    ULONG64 PollRoundCount;    // completion polls that found a used-ring entry and drained again
+    ULONG64 PollRoundCount;    // poll rounds that reaped an entry (a wake only to flush a deferred kick is not one)
     ULONG64 PollEmptyCount;    // completion polls that ran out of budget without finding one
 } QUEUE_TELEMETRY, *PQUEUE_TELEMETRY;
 
@@ -943,6 +957,7 @@ typedef struct _ADAPTER_EXTENSION
     ULONG opt_complete_startio; // request completion during StartIo
     ULONG populate_affinity;    // fill MessageTargets with per-queue affinities
     ULONG kick_batch;           // KickBatch after clamping, 0 or 1 = kick on every submission
+    ULONG completion_poll_us;   // CompletionPollUs after clamping, 0 = no completion polling
     REQUEST_LIST processing_srbs[MAX_CPU];
     ULONG perfFlags;
     PGROUP_AFFINITY pmsg_affinity;

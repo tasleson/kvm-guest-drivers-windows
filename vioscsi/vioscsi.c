@@ -530,10 +530,15 @@ VioScsiFindAdapter(IN PVOID DeviceExtension,
     VioScsiReadRegistryParameter(DeviceExtension,
                                  REGISTRY_POPULATE_AFFINITY,
                                  FIELD_OFFSET(ADAPTER_EXTENSION, populate_affinity));
-    // Not in crash dump mode. Clamped once queue_depth is known, below.
+    // Neither is used in crash dump mode. kick_batch is clamped once queue_depth is known, below.
     adaptExt->kick_batch = 0;
+    adaptExt->completion_poll_us = 0;
     if (!adaptExt->dump_mode)
     {
+        VioScsiReadRegistryParameter(DeviceExtension,
+                                     REGISTRY_COMPLETION_POLL_US,
+                                     FIELD_OFFSET(ADAPTER_EXTENSION, completion_poll_us));
+        adaptExt->completion_poll_us = min(adaptExt->completion_poll_us, VIOSCSI_COMPLETION_POLL_US_MAX);
         VioScsiReadRegistryParameter(DeviceExtension, REGISTRY_KICK_BATCH, FIELD_OFFSET(ADAPTER_EXTENSION, kick_batch));
     }
 
@@ -1867,20 +1872,157 @@ VOID FORCEINLINE DispatchQueue(IN PVOID DeviceExtension, IN ULONG MessageId)
     EXIT_FN();
 }
 
-VOID ProcessQueue(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOOLEAN isr)
+// Disables callbacks and reaps every used-ring entry currently visible on a request queue,
+// completing each request. Returns the number of entries popped. Call under the queue's
+// VioScsiVQLock; QueueIndex is the zero-based request queue index.
+static ULONG VioScsiDrainQueue(IN PADAPTER_EXTENSION adaptExt,
+                               IN PREQUEST_LIST element,
+                               IN struct virtqueue *vq,
+                               IN ULONG QueueIndex,
+                               IN BOOLEAN telemetryActive)
 {
     ULONG_PTR srbId;
     unsigned int len;
+    PSRB_EXTENSION srbExt = NULL;
+    ULONGLONG usedTime = 0;
+    ULONG poppedCount = 0;
+
+    virtqueue_disable_cb(vq);
+    if (telemetryActive)
+    {
+        // One sample per drain batch: every used-ring entry popped by the loop below is
+        // stamped with the time this batch started. virtqueue_enable_cb() can send the caller
+        // around to drain entries that arrived later, so each pass samples again instead of
+        // reusing one timestamp for the whole call.
+        if (!StorPerfQueryCounter(adaptExt, &usedTime))
+        {
+            usedTime = 0;
+        }
+    }
+    while ((srbId = (ULONG_PTR)virtqueue_get_buf(vq, &len)) != 0)
+    {
+        BOOLEAN bFound = FALSE;
+
+        poppedCount++;
+        if (adaptExt->slot_lookup && element->SlotTable != NULL)
+        {
+            // The tag is the slot index plus one: one array load instead of
+            // walking the in-flight list for every completion.
+            ULONG completionSlot = (ULONG)(srbId - 1);
+
+            if (srbId != 0 && completionSlot < element->SlotCount)
+            {
+                srbExt = element->SlotTable[completionSlot];
+                if (srbExt != NULL && srbExt->Slot == completionSlot)
+                {
+                    RemoveEntryList(&srbExt->list_entry);
+                    element->srb_cnt--;
+                    RequestSlotRelease(element, srbExt);
+                    bFound = TRUE;
+                }
+            }
+        }
+        else
+        {
+            PLIST_ENTRY le = NULL;
+
+            for (le = element->srb_list.Flink; le != &element->srb_list && !bFound; le = le->Flink)
+            {
+                srbExt = CONTAINING_RECORD(le, SRB_EXTENSION, list_entry);
+                if (srbExt->id == srbId)
+                {
+                    RemoveEntryList(le);
+                    element->srb_cnt--;
+                    RequestSlotRelease(element, srbExt);
+                    bFound = TRUE;
+                    break;
+                }
+            }
+        }
+
+        if (bFound && telemetryActive)
+        {
+            srbExt->UsedTime = usedTime;
+            StorPerfSyncInFlight(StorPerfQueue(adaptExt->Telemetry, QueueIndex), element);
+        }
+        if (bFound)
+        {
+            StorPerfTargetRemoved(adaptExt->Telemetry, srbExt->QueueIndex, srbExt);
+        }
+
+        if (!bFound)
+        {
+            InterlockedIncrement(&adaptExt->diagCounters.unmatched_completions);
+            RhelDbgPrint(TRACE_LEVEL_WARNING, " No SRB found for ID 0x%p\n", (void *)srbId);
+        }
+
+        if (bFound)
+        {
+            InterlockedIncrement64(&adaptExt->diagCounters.srbs_completed);
+            HandleResponse(adaptExt, &srbExt->cmd);
+        }
+    }
+    return poppedCount;
+}
+
+// Busy-waits, without any lock, until the used ring shows a new entry or Deadline (a StorPort
+// performance counter value) passes. Returns TRUE if an entry showed up. It also stops early, with
+// *KickWake set and FALSE returned, when a submission deferred its doorbell meanwhile
+// (element->kick_pending is read without the lock, as a hint): the caller then flushes that kick
+// instead of letting it wait out the budget. virtqueue_has_buf() is a hint too, since another CPU
+// may be draining the same queue: the caller re-takes the lock and drains for real, and enable_cb
+// at the end of ProcessQueue catches anything missed.
+static BOOLEAN VioScsiPollUsed(IN PADAPTER_EXTENSION adaptExt,
+                               IN struct virtqueue *vq,
+                               IN PREQUEST_LIST element,
+                               IN ULONG64 Deadline,
+                               OUT PBOOLEAN KickWake)
+{
+    ULONG64 now;
+    ULONG i;
+
+    *KickWake = FALSE;
+    for (;;)
+    {
+        if (virtqueue_has_buf(vq))
+        {
+            return TRUE;
+        }
+        if (*(volatile ULONG *)&element->kick_pending != 0)
+        {
+            *KickWake = TRUE;
+            return FALSE;
+        }
+        if (!StorPerfQueryCounter(adaptExt, &now) || now >= Deadline)
+        {
+            return FALSE;
+        }
+        for (i = 0; i < VIOSCSI_POLL_CLOCK_INTERVAL; i++)
+        {
+            YieldProcessor();
+            if (virtqueue_has_buf(vq) || *(volatile ULONG *)&element->kick_pending != 0)
+            {
+                break;
+            }
+        }
+    }
+}
+
+VOID ProcessQueue(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOOLEAN isr)
+{
     PADAPTER_EXTENSION adaptExt = (PADAPTER_EXTENSION)DeviceExtension;
     ULONG index = MESSAGE_TO_QUEUE(MessageID);
     STOR_LOCK_HANDLE queueLock = {0};
     struct virtqueue *vq;
-    PSRB_EXTENSION srbExt = NULL;
     BOOLEAN telemetryActive;
     PQUEUE_TELEMETRY queueStats = NULL;
-    ULONGLONG usedTime = 0;
     ULONG poppedCount = 0;
     BOOLEAN kickNeeded;
+    // Completion polling, see REGISTRY_COMPLETION_POLL_US. Only from a DPC.
+    BOOLEAN pollEnabled = (!isr && !adaptExt->dump_mode && adaptExt->completion_poll_us != 0);
+    BOOLEAN pollStarted = FALSE;
+    ULONG64 pollDeadline = 0;
+    ULONG pollRounds = 0;
 
     ENTER_FN();
 
@@ -1890,6 +2032,7 @@ VOID ProcessQueue(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOOLEAN isr)
     }
 
     PREQUEST_LIST element = &adaptExt->processing_srbs[index - VIRTIO_SCSI_REQUEST_QUEUE_0];
+    ULONG queueIndex = index - VIRTIO_SCSI_REQUEST_QUEUE_0;
     vq = adaptExt->vq[index];
 
     VioScsiVQLock(DeviceExtension, MessageID, &queueLock, isr);
@@ -1898,92 +2041,82 @@ VOID ProcessQueue(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOOLEAN isr)
     telemetryActive = TelemetryActive(adaptExt);
     if (telemetryActive)
     {
-        queueStats = StorPerfQueue(adaptExt->Telemetry, index - VIRTIO_SCSI_REQUEST_QUEUE_0);
+        queueStats = StorPerfQueue(adaptExt->Telemetry, queueIndex);
         if (queueStats != NULL)
         {
             InterlockedIncrement64((PLONG64)&queueStats->WakeupCount);
         }
     }
 
-    do
+    poppedCount += VioScsiDrainQueue(adaptExt, element, vq, queueIndex, telemetryActive);
+
+    // Completion polling: if requests are still outstanding, wait a short while for more
+    // completions instead of returning and paying for another interrupt and DPC. The queue lock is
+    // dropped while spinning so submissions on this queue are not blocked, and callbacks stay
+    // disabled (nothing here re-enables them), so no interrupt is lost: the enable_cb loop below
+    // always runs last, under the lock, and picks up anything that arrived meanwhile.
+    while (pollEnabled && pollRounds < VIOSCSI_POLL_MAX_ROUNDS && element->srb_cnt > 0)
     {
-        virtqueue_disable_cb(vq);
-        if (telemetryActive)
+        BOOLEAN found;
+        BOOLEAN kickWake;
+        ULONG reaped;
+
+        if (!pollStarted)
         {
-            // One sample per drain batch: every used-ring entry popped by the loop below is
-            // stamped with the time this batch started. virtqueue_enable_cb() can send the loop
-            // around to drain entries that arrived later, so each pass samples again instead of
-            // reusing one timestamp for the whole call.
-            if (!StorPerfQueryCounter(DeviceExtension, &usedTime))
+            // One budget for the whole call, spread over every round.
+            LARGE_INTEGER freq = {0};
+            LARGE_INTEGER counter = {0};
+
+            if (StorPortQueryPerformanceCounter(DeviceExtension, &freq, &counter) != STOR_STATUS_SUCCESS ||
+                freq.QuadPart <= 0)
             {
-                usedTime = 0;
+                pollEnabled = FALSE;
+                break;
             }
+            pollDeadline = (ULONG64)counter.QuadPart +
+                           ((ULONG64)freq.QuadPart * adaptExt->completion_poll_us) / VIOSCSI_US_PER_SECOND;
+            pollStarted = TRUE;
         }
-        while ((srbId = (ULONG_PTR)virtqueue_get_buf(vq, &len)) != 0)
+
+        // The device must see everything submitted before we wait for it.
+        kickNeeded = VioScsiFlushDeferredKick(adaptExt, element, vq, queueIndex, telemetryActive);
+        VioScsiVQUnlock(DeviceExtension, MessageID, &queueLock, isr);
+        if (kickNeeded)
         {
-            BOOLEAN bFound = FALSE;
-
-            poppedCount++;
-            if (adaptExt->slot_lookup && element->SlotTable != NULL)
-            {
-                // The tag is the slot index plus one: one array load instead of
-                // walking the in-flight list for every completion.
-                ULONG completionSlot = (ULONG)(srbId - 1);
-
-                if (srbId != 0 && completionSlot < element->SlotCount)
-                {
-                    srbExt = element->SlotTable[completionSlot];
-                    if (srbExt != NULL && srbExt->Slot == completionSlot)
-                    {
-                        RemoveEntryList(&srbExt->list_entry);
-                        element->srb_cnt--;
-                        RequestSlotRelease(element, srbExt);
-                        bFound = TRUE;
-                    }
-                }
-            }
-            else
-            {
-                PLIST_ENTRY le = NULL;
-
-                for (le = element->srb_list.Flink; le != &element->srb_list && !bFound; le = le->Flink)
-                {
-                    srbExt = CONTAINING_RECORD(le, SRB_EXTENSION, list_entry);
-                    if (srbExt->id == srbId)
-                    {
-                        RemoveEntryList(le);
-                        element->srb_cnt--;
-                        RequestSlotRelease(element, srbExt);
-                        bFound = TRUE;
-                        break;
-                    }
-                }
-            }
-
-            if (bFound && telemetryActive)
-            {
-                srbExt->UsedTime = usedTime;
-                StorPerfSyncInFlight(StorPerfQueue(adaptExt->Telemetry, index - VIRTIO_SCSI_REQUEST_QUEUE_0),
-                                     element);
-            }
-            if (bFound)
-            {
-                StorPerfTargetRemoved(adaptExt->Telemetry, srbExt->QueueIndex, srbExt);
-            }
-
-            if (!bFound)
-            {
-                InterlockedIncrement(&adaptExt->diagCounters.unmatched_completions);
-                RhelDbgPrint(TRACE_LEVEL_WARNING, " No SRB found for ID 0x%p\n", (void *)srbId);
-            }
-
-            if (bFound)
-            {
-                InterlockedIncrement64(&adaptExt->diagCounters.srbs_completed);
-                HandleResponse(DeviceExtension, &srbExt->cmd);
-            }
+            VioScsiKick(adaptExt, vq, queueIndex, telemetryActive);
         }
-    } while (!virtqueue_enable_cb(vq));
+
+        found = VioScsiPollUsed(adaptExt, vq, element, pollDeadline, &kickWake);
+
+        VioScsiVQLock(DeviceExtension, MessageID, &queueLock, isr);
+        telemetryActive = TelemetryActive(adaptExt);
+        if (!found && !kickWake)
+        {
+            // Budget ran out with nothing to reap.
+            if (telemetryActive && queueStats != NULL)
+            {
+                InterlockedIncrement64((PLONG64)&queueStats->PollEmptyCount);
+            }
+            break;
+        }
+        // Every wait counts towards the round cap, but a round is only counted in PollRoundCount
+        // if it reaped something: a wake for a deferred kick that finds an empty ring is not one.
+        // The deferred kick itself is flushed at the top of the next iteration.
+        pollRounds++;
+        reaped = VioScsiDrainQueue(adaptExt, element, vq, queueIndex, telemetryActive);
+        poppedCount += reaped;
+        if (reaped != 0 && telemetryActive && queueStats != NULL)
+        {
+            InterlockedIncrement64((PLONG64)&queueStats->PollRoundCount);
+        }
+    }
+
+    // Always the last step: re-enabling callbacks reports entries that arrived since the last
+    // drain, and those are drained before trying again.
+    while (!virtqueue_enable_cb(vq))
+    {
+        poppedCount += VioScsiDrainQueue(adaptExt, element, vq, queueIndex, telemetryActive);
+    }
 
     if (telemetryActive && queueStats != NULL && poppedCount == 0)
     {
@@ -1991,12 +2124,12 @@ VOID ProcessQueue(IN PVOID DeviceExtension, IN ULONG MessageID, IN BOOLEAN isr)
     }
 
     // A completion of a doorbelled request is what flushes a deferred kick (see REGISTRY_KICK_BATCH).
-    kickNeeded = VioScsiFlushDeferredKick(adaptExt, element, vq, index - VIRTIO_SCSI_REQUEST_QUEUE_0, telemetryActive);
+    kickNeeded = VioScsiFlushDeferredKick(adaptExt, element, vq, queueIndex, telemetryActive);
 
     VioScsiVQUnlock(DeviceExtension, MessageID, &queueLock, isr);
     if (kickNeeded)
     {
-        VioScsiKick(adaptExt, vq, index - VIRTIO_SCSI_REQUEST_QUEUE_0, telemetryActive);
+        VioScsiKick(adaptExt, vq, queueIndex, telemetryActive);
     }
 
     EXIT_FN();
