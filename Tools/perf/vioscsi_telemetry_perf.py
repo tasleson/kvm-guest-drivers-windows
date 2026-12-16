@@ -1049,6 +1049,10 @@ class Config:
     # QEMU sub-configuration. The defaults reproduce the harness's original
     # command line exactly.
     aio: str = "threads"
+    # "none" reproduces the original command line; "writeback" lets the host
+    # page cache absorb writes, which splits QEMU write submission cost from
+    # host-side write behavior.
+    cache: str = "none"
     iothread: int = 0
     iothread_vq: bool = False
     scsi_model: str = "virtio-scsi-pci"
@@ -1233,7 +1237,7 @@ def build_qemu_argv(cfg: Config) -> list:
                 else str(run / f"data{index}.raw")
             argv += ["-drive",
                      f"if=none,id={node},file={path},"
-                     f"format=raw,cache=none,aio={cfg.aio}"]
+                     f"format=raw,cache={cfg.cache},aio={cfg.aio}"]
         if cfg.data_model == "blk":
             argv += ["-device",
                      f"virtio-blk-pci,drive={node},"
@@ -1893,7 +1897,7 @@ def parse_args(argv: Optional[list] = None) -> Config:
                     "counters against diskspd.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--backend", choices=("raw", "null"), default="raw",
-                        help="raw: preallocated files with cache=none; "
+                        help="raw: preallocated raw files; "
                              "null: QEMU null-co, to isolate driver CPU cost")
     parser.add_argument("--disks", type=int, default=8,
                         help=f"vioscsi data disks, each on its own SCSI "
@@ -1942,6 +1946,13 @@ def parse_args(argv: Optional[list] = None) -> Config:
     parser.add_argument("--aio", choices=("threads", "io_uring", "native"),
                         default="threads",
                         help="QEMU AIO mode for the raw data drives")
+    parser.add_argument("--cache",
+                        choices=("none", "writeback", "unsafe", "directsync",
+                                 "writethrough"),
+                        default="none",
+                        help="QEMU cache mode for the raw data drives "
+                             "(raw backend only; non-none modes make the "
+                             "host fio baseline not comparable)")
     parser.add_argument("--iothread", type=int, default=0, metavar="N",
                         help="create N iothreads; 1 attaches it to the "
                              "controller, more can be used with --iothread-vq")
@@ -1988,8 +1999,8 @@ def parse_args(argv: Optional[list] = None) -> Config:
         parser.error(f"--disks must be between 1 and {MAX_DISKS}")
     if args.rounds < 1:
         parser.error("--rounds must be at least 1")
-    if not 1 <= args.write_percent <= 100:
-        parser.error("--write-percent must be between 1 and 100")
+    if not 0 <= args.write_percent <= 100:
+        parser.error("--write-percent must be between 0 and 100")
     if args.iothread < 0:
         parser.error("--iothread must be 0 or more")
     if args.iothread_vq and args.iothread < 1:
@@ -2002,6 +2013,10 @@ def parse_args(argv: Optional[list] = None) -> Config:
               file=sys.stderr)
     if args.host_baseline and args.backend != "raw":
         parser.error("--host-baseline requires --backend raw")
+    if args.host_baseline and args.cache != "none":
+        parser.error("--host-baseline is only comparable with --cache none; "
+                     "other cache modes run the guest through the host page "
+                     "cache while the fio baseline stays direct I/O")
     if args.host_fio_engine not in ("libaio", "io_uring", "psync"):
         parser.error("--host-fio-engine must be libaio, io_uring or psync")
     if args.raw_device is not None:
@@ -2029,7 +2044,8 @@ def parse_args(argv: Optional[list] = None) -> Config:
         write_percent=args.write_percent, block_size=args.block_size,
         seed=args.seed, boot_timeout=args.boot_timeout,
         keep_vm=args.keep_vm, boot_only=args.boot_only, dry_run=args.dry_run,
-        aio=args.aio, iothread=args.iothread, iothread_vq=args.iothread_vq,
+        aio=args.aio, cache=args.cache,
+        iothread=args.iothread, iothread_vq=args.iothread_vq,
         scsi_model=args.scsi_model, host_baseline=args.host_baseline,
         host_fio_engine=args.host_fio_engine,
         prefill_raw=args.prefill_raw,

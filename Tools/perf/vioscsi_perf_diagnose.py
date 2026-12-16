@@ -145,6 +145,13 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
                         help="run fio on the raw files before boot; default "
                              "on for the raw backend, unavailable for null")
     parser.add_argument("--backend", choices=("raw", "null"), default="raw")
+    parser.add_argument("--cache",
+                        choices=("none", "writeback", "unsafe", "directsync",
+                                 "writethrough"),
+                        default="none",
+                        help="QEMU cache mode for the raw data drives; "
+                             "non-none modes disable the host fio baseline "
+                             "(not comparable through the page cache)")
     parser.add_argument("--keep-vm", action="store_true",
                         help="keep overlays, data disks and TPM copies")
     parser.add_argument("--dry-run", action="store_true",
@@ -179,8 +186,8 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
         parser.error("--cpus must be at least 1")
     if args.queue_depth < 1:
         parser.error("--queue-depth must be at least 1")
-    if not 1 <= args.write_percent <= 100:
-        parser.error("--write-percent must be between 1 and 100")
+    if not 0 <= args.write_percent <= 100:
+        parser.error("--write-percent must be between 0 and 100")
     if args.host_baseline and args.backend != "raw":
         parser.error("--host-baseline requires --backend raw")
     return args
@@ -237,6 +244,7 @@ def build_base_argv(args: argparse.Namespace) -> list:
     if args.raw_device is not None:
         argv += ["--raw-device", str(args.raw_device)]
     argv += ["--data-model", args.data_model]
+    argv += ["--cache", args.cache]
     return argv
 
 
@@ -785,6 +793,16 @@ def main(argv: Optional[list] = None) -> int:
         host_baseline = args.host_baseline
     if host_baseline and args.backend != "raw":
         raise base.HarnessError("--host-baseline requires --backend raw")
+    if host_baseline and args.cache != "none":
+        # A page-cached guest workload is not comparable to the direct-I/O
+        # fio baseline; drop the baseline rather than record a bad number.
+        if args.host_baseline is None:
+            base.log("host baseline disabled: --cache " + args.cache +
+                     " runs the guest through the host page cache")
+            host_baseline = False
+        else:
+            raise base.HarnessError(
+                "--host-baseline is only comparable with --cache none")
 
     template = base.parse_args(build_base_argv(args))
     stamp = time.strftime("%Y%m%d-%H%M%S")
