@@ -29,6 +29,12 @@
  * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
  * SUCH DAMAGE.
  */
+// intrin.h (rdtsc, cpuid for TimerCost) pulls in limits.h, so it goes before trace.h defines
+// UCHAR_MAX.
+#if defined(_M_IX86) || defined(_M_AMD64)
+#include <intrin.h>
+#endif
+
 #include "vioscsi.h"
 #include "helper.h"
 #include "vioscsidt.h"
@@ -58,6 +64,7 @@
 // Method ids for VIOSCSI_TELEMETRY_GUID_INDEX.
 #define VIOSCSI_TELEMETRY_METHOD_GETCHUNK    1
 #define VIOSCSI_TELEMETRY_METHOD_SETENABLED  2
+#define VIOSCSI_TELEMETRY_METHOD_TIMERCOST   3
 
 BOOLEAN IsCrashDumpMode;
 // Statically initialized so it sits in the image's .data with the magic already in place.
@@ -3644,6 +3651,152 @@ VioScsiQueryWmiDataBlock(IN PVOID Context,
     return TRUE;
 }
 
+// TimerCost: time each clock source with the same loop shape so the empty loop (source 0) is a
+// baseline to subtract. The loop runs in blocks of VIOSCSI_TIMER_COST_BLOCK calls and checks a
+// time budget once per block, so the check is amortized and identical for every source. This
+// runs in the WMI SRB path at DISPATCH_LEVEL, hence the budget: a source stops early (Calls
+// reports how many were made) once it has run for VIOSCSI_TIMER_COST_BUDGET_MS.
+#define VIOSCSI_TIMER_COST_BLOCK     64
+#define VIOSCSI_TIMER_COST_BUDGET_MS 20
+
+#if defined(_M_IX86) || defined(_M_AMD64)
+#define VIOSCSI_TIMER_COST_TSC() ((ULONG64)__rdtsc())
+#else
+#define VIOSCSI_TIMER_COST_TSC() ((ULONG64)0)
+#endif
+
+// Run source 'idx': evaluate 'expr' for each call and fold it into the volatile sink so the
+// compiler cannot drop it. 'n' is the loop counter, used by the baseline. Expects the caller's
+// locals sink, iterations, budgetTicks and Out. The call count is rounded up to a whole block.
+#define VIOSCSI_TIMER_COST_MEASURE(idx, expr)                                                                          \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        ULONG64 done = 0;                                                                                              \
+        ULONG64 c0, c1, t0, now;                                                                                       \
+        ULONG n;                                                                                                       \
+        c0 = VIOSCSI_TIMER_COST_TSC();                                                                                 \
+        t0 = (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart;                                                        \
+        do                                                                                                             \
+        {                                                                                                              \
+            for (n = 0; n < VIOSCSI_TIMER_COST_BLOCK; n++)                                                             \
+            {                                                                                                          \
+                sink += (ULONG64)(expr);                                                                               \
+            }                                                                                                          \
+            done += VIOSCSI_TIMER_COST_BLOCK;                                                                          \
+            c1 = VIOSCSI_TIMER_COST_TSC();                                                                             \
+            now = (ULONG64)KeQueryPerformanceCounter(NULL).QuadPart;                                                   \
+        } while (done < iterations && (now - t0) < budgetTicks);                                                       \
+        Out->Calls[idx] = done;                                                                                        \
+        Out->QpcTicks[idx] = now - t0;                                                                                 \
+        Out->TscCycles[idx] = c1 - c0;                                                                                 \
+    } while (0)
+
+// Wrappers for the clocks that return through a pointer. Several of them (KeQueryTickCount,
+// KeQuerySystemTime) are macros that expand to a statement block on some architectures, so
+// they cannot sit inside the macro's expression argument directly.
+static FORCEINLINE ULONG64 VioScsiTimerTickCount(VOID)
+{
+    LARGE_INTEGER t;
+    KeQueryTickCount(&t);
+    return (ULONG64)t.QuadPart;
+}
+
+static FORCEINLINE ULONG64 VioScsiTimerSystemTime(VOID)
+{
+    LARGE_INTEGER t;
+    KeQuerySystemTime(&t);
+    return (ULONG64)t.QuadPart;
+}
+
+static FORCEINLINE ULONG64 VioScsiTimerStorPortSystemTime(VOID)
+{
+    LARGE_INTEGER t;
+    StorPortQuerySystemTime(&t);
+    return (ULONG64)t.QuadPart;
+}
+
+static FORCEINLINE ULONG64 VioScsiTimerStorPortQpc(IN PADAPTER_EXTENSION adaptExt)
+{
+    LARGE_INTEGER t;
+    t.QuadPart = 0;
+    StorPortQueryPerformanceCounter(adaptExt, NULL, &t);
+    return (ULONG64)t.QuadPart;
+}
+
+static FORCEINLINE ULONG64 VioScsiTimerInterruptTimePrecise(VOID)
+{
+    ULONG64 qpc;
+    ULONG64 time = KeQueryInterruptTimePrecise(&qpc);
+    return time ^ qpc;
+}
+
+static FORCEINLINE ULONG64 VioScsiTimerSystemTimePrecise(VOID)
+{
+    LARGE_INTEGER t;
+    KeQuerySystemTimePrecise(&t);
+    return (ULONG64)t.QuadPart;
+}
+
+#if defined(_M_IX86) || defined(_M_AMD64)
+// RDTSCP is not in every CPU model a hypervisor exposes (qemu64, kvm64), and executing it there
+// raises #UD, so check CPUID 0x80000001 EDX bit 27 before using it.
+static BOOLEAN VioScsiTimerHasRdtscp(VOID)
+{
+    int regs[4];
+
+    __cpuid(regs, 0x80000000);
+    if ((unsigned int)regs[0] < 0x80000001)
+    {
+        return FALSE;
+    }
+    __cpuid(regs, 0x80000001);
+    return (regs[3] & (1 << 27)) != 0;
+}
+#endif
+
+static VOID VioScsiTimerCostRun(IN PADAPTER_EXTENSION adaptExt, IN ULONG Iterations, OUT PVioScsiTimerCost_OUT Out)
+{
+    volatile ULONG64 sink = 0;
+    LARGE_INTEGER freq;
+    ULONG64 iterations;
+    ULONG64 budgetTicks;
+#if defined(_M_IX86) || defined(_M_AMD64)
+    unsigned int aux;
+#endif
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    if (Iterations == 0)
+    {
+        Iterations = VIOSCSI_TIMER_COST_DEFAULT_ITERATIONS;
+    }
+    iterations = min(Iterations, VIOSCSI_TIMER_COST_MAX_ITERATIONS);
+
+    KeQueryPerformanceCounter(&freq);
+    budgetTicks = (ULONG64)freq.QuadPart * VIOSCSI_TIMER_COST_BUDGET_MS / 1000;
+
+    Out->SourceCount = VIOSCSI_TIMER_SOURCE_COUNT;
+    Out->TimeIncrement = KeQueryTimeIncrement();
+    Out->QpcFrequency = (ULONG64)freq.QuadPart;
+
+    VIOSCSI_TIMER_COST_MEASURE(0, n);
+    VIOSCSI_TIMER_COST_MEASURE(1, KeQueryInterruptTime());
+    VIOSCSI_TIMER_COST_MEASURE(2, VioScsiTimerTickCount());
+    VIOSCSI_TIMER_COST_MEASURE(3, VioScsiTimerSystemTime());
+    VIOSCSI_TIMER_COST_MEASURE(4, VioScsiTimerStorPortSystemTime());
+    VIOSCSI_TIMER_COST_MEASURE(5, KeQueryUnbiasedInterruptTime());
+    VIOSCSI_TIMER_COST_MEASURE(6, KeQueryPerformanceCounter(NULL).QuadPart);
+    VIOSCSI_TIMER_COST_MEASURE(7, VioScsiTimerStorPortQpc(adaptExt));
+    VIOSCSI_TIMER_COST_MEASURE(8, VioScsiTimerInterruptTimePrecise());
+    VIOSCSI_TIMER_COST_MEASURE(9, VioScsiTimerSystemTimePrecise());
+#if defined(_M_IX86) || defined(_M_AMD64)
+    VIOSCSI_TIMER_COST_MEASURE(10, __rdtsc());
+    if (VioScsiTimerHasRdtscp())
+    {
+        VIOSCSI_TIMER_COST_MEASURE(11, __rdtscp(&aux));
+    }
+#endif
+}
+
 UCHAR
 VioScsiExecuteWmiMethod(IN PVOID Context,
                         IN PSCSIWMI_REQUEST_CONTEXT RequestContext,
@@ -3974,6 +4127,30 @@ VioScsiExecuteWmiMethod(IN PVOID Context,
                             }
                             size = 0;
                             status = SRB_STATUS_SUCCESS;
+                        }
+                        break;
+                    case VIOSCSI_TELEMETRY_METHOD_TIMERCOST:
+                        {
+                            PVioScsiTimerCost_IN pInBfr = (PVioScsiTimerCost_IN)Buffer;
+                            PVioScsiTimerCost_OUT pOutBfr = (PVioScsiTimerCost_OUT)Buffer;
+                            ULONG iterations;
+
+                            RhelDbgPrint(TRACE_LEVEL_INFORMATION, " --> VioScsiTelemetry TimerCost\n");
+                            if (InBufferSize < VioScsiTimerCost_IN_SIZE)
+                            {
+                                status = SRB_STATUS_ERROR;
+                                break;
+                            }
+                            size = VioScsiTimerCost_OUT_SIZE;
+                            if (OutBufferSize < size)
+                            {
+                                status = SRB_STATUS_DATA_OVERRUN;
+                                break;
+                            }
+                            // The IN and OUT structs share one buffer: capture the input before
+                            // the output overwrites it.
+                            iterations = pInBfr->Iterations;
+                            VioScsiTimerCostRun(adaptExt, iterations, pOutBfr);
                         }
                         break;
                     default:

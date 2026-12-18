@@ -9,6 +9,7 @@ This directory contains diagnostic tools for Windows guest systems running virti
 - **CollectSystemInfo-WinPE.ps1** - Offline diagnostics from WinPE/WinRE
 - **GetVioScsiTelemetry.ps1** - vioscsi per-queue and per-target I/O, latency and error counters from a running system
 - **vioscsi_telemetry.js** - WinDbg script showing the same vioscsi counters from a kernel crash dump
+- **GetVioScsiTimerCost.ps1** - Per-call cost (ns and TSC cycles) of every clock a vioscsi miniport can read, measured inside the driver
 - **GetVioScsiDriverInfo.ps1** - Which vioscsi driver is installed and loaded (file hash, version, driver store, boot time), to confirm a new build is the one running
 
 ---
@@ -359,6 +360,38 @@ Stalled targets can also be picked out of the objects:
 collected from a guest can be examined elsewhere (Windows PowerShell 5.1 or PowerShell 7).
 The saved blob is the driver's full live telemetry block; the parser reads the layout from
 its own header.
+
+---
+
+# GetVioScsiTimerCost
+
+## Overview
+
+Per-I/O telemetry reads a clock on every request, so which clock the driver uses matters.
+This script calls the `TimerCost` method (id 3) of the `root\wmi` class `VioScsiTelemetryGuid`.
+Inside the driver, at DISPATCH_LEVEL, it times a tight loop of calls to each clock a miniport can read:
+`KeQueryInterruptTime`, `KeQueryTickCount`, `KeQuerySystemTime`, `StorPortQuerySystemTime`,
+`KeQueryUnbiasedInterruptTime`, `KeQueryPerformanceCounter`, `StorPortQueryPerformanceCounter`,
+`KeQueryInterruptTimePrecise`, `KeQuerySystemTimePrecise`, `__rdtsc` and `__rdtscp`, plus an empty loop
+of the same shape as a baseline. The table shows nanoseconds and TSC cycles per call, raw and net of the
+baseline. Calls are made in blocks of 64, so the count is rounded up, and each source is capped at about
+20 ms, so a slow clock may make fewer calls than requested; the `Calls` column shows how many it did. The
+whole method can hold the adapter for about 0.25 s at DISPATCH_LEVEL, so do not run it during a benchmark.
+Interrupts and DPCs are not masked, so run it a few times and take the lowest numbers. `__rdtscp` is
+skipped (n/a) when the virtual CPU does not report RDTSCP, as with the `qemu64` and `kvm64` models.
+
+The QPC frequency hints at the clocksource: 14.318 MHz is the HPET and 3.579545 MHz the ACPI PM timer,
+both of which trap to the host. Windows 10 and later report 10 MHz for TSC-backed sources, which is
+usually the TSC or the Hyper-V reference TSC page and cheap; the measured ns/call is the ground truth.
+The result depends on the hypervisor configuration.
+
+## Usage
+
+```powershell
+.\GetVioScsiTimerCost.ps1                          # 100000 calls per source, every vioscsi adapter
+.\GetVioScsiTimerCost.ps1 -Iterations 500000       # more calls (the driver clamps to 1000000)
+.\GetVioScsiTimerCost.ps1 -InstanceName '*PCIID*'  # only adapters whose WMI instance name matches
+```
 
 ---
 

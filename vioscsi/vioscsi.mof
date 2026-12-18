@@ -92,4 +92,13 @@ class VioScsiTelemetryGuid
 
     [WmiMethodId(2), Implemented, Description("Enable or disable per-I/O telemetry updates at run time; the block stays allocated and GetChunk keeps working, showing counters frozen while disabled")]
     void SetEnabled([in, Description("1 = enable, 0 = disable")] uint32 Enable);
+
+    [WmiMethodId(3), Implemented, Description("Benchmark the per-call cost of every clock a miniport can read (bounded to about 20 ms per source, runs at DISPATCH_LEVEL)")]
+    void TimerCost([in, Description("Calls per source, rounded up to a multiple of 64; 0 = 100000, clamped to 1000000")] uint32 Iterations,
+                   [out, Description("Number of timer sources measured")] uint32 SourceCount,
+                   [out, Description("KeQueryTimeIncrement, in 100 ns units")] uint32 TimeIncrement,
+                   [out, Description("QueryPerformanceCounter frequency in Hz")] uint64 QpcFrequency,
+                   [out, MAX(12), Description("Calls actually made per source, 0 = source not available (no RDTSCP, or not x86/x64)")] uint64 Calls[],
+                   [out, MAX(12), Description("Elapsed QPC ticks per source")] uint64 QpcTicks[],
+                   [out, MAX(12), Description("Elapsed TSC cycles per source, 0 if not x86/x64")] uint64 TscCycles[]);
 };

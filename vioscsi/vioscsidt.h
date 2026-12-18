@@ -184,4 +184,62 @@ typedef struct _VioScsiTelemetryChunk_OUT
 #define VioScsiTelemetryChunk_OUT_SIZE(ChunkLength)                                                                      \
     (FIELD_OFFSET(VioScsiTelemetryChunk_OUT, Data) + (ChunkLength))
 
+// TimerCost benchmarks every clock source a miniport can read. Indexes into the arrays below:
+//  0 empty loop (baseline, no timer call)    6 KeQueryPerformanceCounter(NULL)
+//  1 KeQueryInterruptTime                    7 StorPortQueryPerformanceCounter
+//  2 KeQueryTickCount                        8 KeQueryInterruptTimePrecise
+//  3 KeQuerySystemTime                       9 KeQuerySystemTimePrecise
+//  4 StorPortQuerySystemTime                10 __rdtsc (x86/x64 only)
+//  5 KeQueryUnbiasedInterruptTime           11 __rdtscp (x86/x64 only)
+#define VIOSCSI_TIMER_SOURCE_COUNT                  12
+
+// Iterations default (input 0) and upper clamp.
+#define VIOSCSI_TIMER_COST_DEFAULT_ITERATIONS       100000
+#define VIOSCSI_TIMER_COST_MAX_ITERATIONS           1000000
+
+typedef struct _VioScsiTimerCost_IN
+{
+    //
+    ULONG Iterations;
+#define VioScsiTimerCost_IN_Iterations_SIZE sizeof(ULONG)
+#define VioScsiTimerCost_IN_Iterations_ID   1
+} VioScsiTimerCost_IN, *PVioScsiTimerCost_IN;
+
+#define VioScsiTimerCost_IN_SIZE (FIELD_OFFSET(VioScsiTimerCost_IN, Iterations) + VioScsiTimerCost_IN_Iterations_SIZE)
+
+typedef struct _VioScsiTimerCost_OUT
+{
+    //
+    ULONG SourceCount;
+#define VioScsiTimerCost_OUT_SourceCount_SIZE sizeof(ULONG)
+#define VioScsiTimerCost_OUT_SourceCount_ID   1
+
+    //
+    ULONG TimeIncrement;
+#define VioScsiTimerCost_OUT_TimeIncrement_SIZE sizeof(ULONG)
+#define VioScsiTimerCost_OUT_TimeIncrement_ID   2
+
+    //
+    ULONG64 QpcFrequency;
+#define VioScsiTimerCost_OUT_QpcFrequency_SIZE sizeof(ULONG64)
+#define VioScsiTimerCost_OUT_QpcFrequency_ID   3
+
+    //
+    ULONG64 Calls[VIOSCSI_TIMER_SOURCE_COUNT];
+#define VioScsiTimerCost_OUT_Calls_SIZE (sizeof(ULONG64) * VIOSCSI_TIMER_SOURCE_COUNT)
+#define VioScsiTimerCost_OUT_Calls_ID   4
+
+    //
+    ULONG64 QpcTicks[VIOSCSI_TIMER_SOURCE_COUNT];
+#define VioScsiTimerCost_OUT_QpcTicks_SIZE (sizeof(ULONG64) * VIOSCSI_TIMER_SOURCE_COUNT)
+#define VioScsiTimerCost_OUT_QpcTicks_ID   5
+
+    //
+    ULONG64 TscCycles[VIOSCSI_TIMER_SOURCE_COUNT];
+#define VioScsiTimerCost_OUT_TscCycles_SIZE (sizeof(ULONG64) * VIOSCSI_TIMER_SOURCE_COUNT)
+#define VioScsiTimerCost_OUT_TscCycles_ID   6
+} VioScsiTimerCost_OUT, *PVioScsiTimerCost_OUT;
+
+#define VioScsiTimerCost_OUT_SIZE (FIELD_OFFSET(VioScsiTimerCost_OUT, TscCycles) + VioScsiTimerCost_OUT_TscCycles_SIZE)
+
 #endif

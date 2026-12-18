@@ -53,7 +53,9 @@
 #include <stdarg.h>
 #include "kdebugprint.h"
 
+#ifndef UCHAR_MAX
 #define UCHAR_MAX 0xFF
+#endif
 #define DbgGetScsiOp(Srb) (SRB_CDB(Srb) ? SRB_CDB(Srb)->CDB6GENERIC.OperationCode : UCHAR_MAX)
 
 char *DbgGetScsiOpStr(IN UCHAR opCode);
